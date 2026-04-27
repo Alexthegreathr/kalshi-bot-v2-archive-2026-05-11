@@ -71,13 +71,25 @@ def classify_intent(
     live_threshold: ThresholdSet,
     shadow_threshold: ThresholdSet,
 ) -> ClassificationResult:
-    """Classify one intent against both threshold sets.
+    """Classify one BUY intent against both threshold sets.
+
+    Sells are NOT classified here — they bypass thresholds and instead
+    require a position to close. The harness's intent router checks
+    ``intent.direction`` and only calls ``classify_intent`` for buys.
+    Calling this with a sell raises ``ValueError`` to make the routing
+    contract loud.
 
     Computes edge, fee, edge-multiple-of-fees, then applies both
     thresholds. Coherence check on the threshold sets (shadow ≤ live
     on every dimension) is the caller's responsibility — usually
     enforced at config load by ``BacktestConfig.__post_init__``.
     """
+    if intent.direction != "buy":
+        raise ValueError(
+            f"classify_intent only handles direction='buy'; got "
+            f"{intent.direction!r}. Sells are routed differently — see "
+            f"the harness intent router."
+        )
     edge_pp = _edge_pp(intent)
     fee_cents = fee_for_fill(
         fee_cfg,

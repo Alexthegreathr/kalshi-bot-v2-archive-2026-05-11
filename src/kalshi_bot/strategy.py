@@ -39,6 +39,15 @@ from typing import Literal, Mapping, Protocol, runtime_checkable
 Side = Literal["yes", "no"]
 """Side of a Kalshi binary contract."""
 
+Direction = Literal["buy", "sell"]
+"""Whether an intent opens a position (buy) or closes one (sell).
+
+A sell is only meaningful if the strategy already holds a position on
+the same (ticker, side). The harness rejects sells with no position
+to close — see Q7 in PHASE_3A_BRIEF.md and the harness routing in
+step 10.
+"""
+
 
 # ===== TradeIntent =====
 
@@ -47,19 +56,29 @@ Side = Literal["yes", "no"]
 class TradeIntent:
     """A strategy's desire to place an order.
 
-    The harness applies threshold filtering, the fill simulator decides
-    whether the limit price ever crosses, and the result is recorded.
-    The strategy never reasons about thresholds or fills — only about
-    its own model probability and the implied edge vs the market.
+    The harness applies threshold filtering (for BUYS only — sells skip
+    threshold classification and instead require an existing position
+    to close), the fill simulator decides whether the limit price ever
+    crosses, and the result is recorded. The strategy never reasons
+    about thresholds or fills — only about its own model probability
+    and the implied edge vs the market.
 
     ``model_probability`` is the strategy's estimate that the underlying
     contract resolves YES. For a ``side="no"`` intent, the strategy
     still reports its YES probability — interpretation as a NO bet is
     the harness's job (NO contract pays $1 if YES resolves NO).
+
+    ``direction`` distinguishes opens (buys) from closes (sells). A
+    ``sell`` intent only makes sense if the strategy already holds a
+    position on the same ``(ticker, side)``; otherwise the harness
+    rejects it with ``rejection_reason="no_position_to_close"``. This
+    is the brief's intent per Q7, even though the bare TradeIntent
+    spec was incomplete on this point.
     """
 
     ticker: str
     side: Side
+    direction: Direction
     size_contracts: int
     limit_price_cents: int
     model_probability: float
@@ -70,6 +89,10 @@ class TradeIntent:
             raise ValueError("ticker must be non-empty")
         if self.side not in ("yes", "no"):
             raise ValueError(f"side must be 'yes' or 'no', got {self.side!r}")
+        if self.direction not in ("buy", "sell"):
+            raise ValueError(
+                f"direction must be 'buy' or 'sell', got {self.direction!r}"
+            )
         if not isinstance(self.size_contracts, int) or isinstance(
             self.size_contracts, bool
         ):

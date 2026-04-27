@@ -58,6 +58,7 @@ def _shadow() -> ThresholdSet:
 def _intent(
     side: str = "yes",
     *,
+    direction: str = "buy",
     price: int = 40,
     size: int = 10,
     prob: float = 0.55,
@@ -66,6 +67,7 @@ def _intent(
     return TradeIntent(
         ticker=ticker,
         side=side,  # type: ignore[arg-type]
+        direction=direction,  # type: ignore[arg-type]
         size_contracts=size,
         limit_price_cents=price,
         model_probability=prob,
@@ -230,3 +232,11 @@ def test_classification_result_is_frozen() -> None:
     r = _classify(_intent("yes", price=40, size=10, prob=0.55))
     with pytest.raises(dataclasses.FrozenInstanceError):
         r.category = "rejected"  # type: ignore[misc]
+
+
+def test_classify_rejects_sell_intent() -> None:
+    """Sells bypass threshold classification — caller must route them
+    to the position-close path. This guard catches accidental misuse."""
+    sell = _intent("yes", direction="sell", price=40, size=10, prob=0.55)
+    with pytest.raises(ValueError, match="direction='buy'"):
+        _classify(sell)

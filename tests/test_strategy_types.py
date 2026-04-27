@@ -43,6 +43,7 @@ def _ok_intent(**overrides: object) -> TradeIntent:
     base: dict[str, object] = {
         "ticker": "KXHIGHNY-26APR27-B66.5",
         "side": "yes",
+        "direction": "buy",
         "size_contracts": 5,
         "limit_price_cents": 42,
         "model_probability": 0.45,
@@ -64,10 +65,21 @@ def test_trade_intent_rejects_empty_ticker() -> None:
         _ok_intent(ticker="")
 
 
-@pytest.mark.parametrize("bad", ["buy", "sell", "long", "", "YES", "Yes"])
+@pytest.mark.parametrize("bad", ["long", "", "YES", "Yes", "y"])
 def test_trade_intent_rejects_invalid_side(bad: str) -> None:
     with pytest.raises(ValueError, match="side"):
         _ok_intent(side=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", ["open", "close", "", "BUY", "Sell", "yes"])
+def test_trade_intent_rejects_invalid_direction(bad: str) -> None:
+    with pytest.raises(ValueError, match="direction"):
+        _ok_intent(direction=bad)  # type: ignore[arg-type]
+
+
+def test_trade_intent_accepts_buy_and_sell() -> None:
+    _ok_intent(direction="buy")
+    _ok_intent(direction="sell")
 
 
 def test_trade_intent_rejects_zero_size() -> None:
