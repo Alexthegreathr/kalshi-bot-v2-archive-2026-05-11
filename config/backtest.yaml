@@ -1,0 +1,54 @@
+# Backtest harness runtime configuration.
+#
+# This file is loaded by scripts/backtest.py. The harness fails loud at
+# startup if any required field is missing or out of range. See
+# src/kalshi_bot/backtest/config.py for the full validation rules.
+#
+# Bankroll here is INDEPENDENT of config/risk.yaml — backtest bankroll
+# is a per-run setting, not the live bankroll.
+
+# How often the harness invokes Strategy.on_tick. The strategy sees a
+# stable temporal grid; intermediate market events are still consumed
+# by the replay layer for fill-simulation and state reconstruction.
+cadence_seconds: 60
+
+# Fill model. Only "pessimistic" is implemented in Phase 3a — a limit
+# order fills only if a real public_trade event in the historical data
+# crosses the limit price during (intent_time, next_tick_time]. Fill
+# price is the limit price (no improvement). The harness fails loud if
+# this is anything else.
+fill_model: pessimistic
+
+# Per-run starting bankroll, in integer cents.
+# 12500 = $125.00 — matches the user's actual capital.
+bankroll_cents: 12500
+
+# Position-size cap, as a fraction of bankroll. The harness rejects any
+# TradeIntent whose (limit_price_cents * size_contracts) exceeds this
+# fraction of bankroll, recording the rejection. Phase 5 enforces the
+# same cap live, so the backtest must reflect what would actually have
+# been placed.
+max_position_pct_bankroll: 0.10
+
+# Threshold sets — strategies do NOT see these. The harness classifies
+# each TradeIntent at evaluation time:
+#   - "live"        passes live_threshold       → real-money P&L
+#   - "shadow_only" passes shadow_threshold     → shadow P&L
+#                   but NOT live_threshold
+#   - "rejected"    passes neither              → recorded only
+#
+# Invariants checked at load: shadow must be no stricter than live on
+# every dimension (min_edge_pp ≤, min_edge_multiple_of_fees ≤,
+# price_min_cents ≤, price_max_cents ≥). Violating these would mean a
+# trade could pass live but not shadow, which is incoherent.
+live_threshold:
+  min_edge_multiple_of_fees: 2.0
+  min_edge_pp: 5.0
+  price_min_cents: 5
+  price_max_cents: 95
+
+shadow_threshold:
+  min_edge_multiple_of_fees: 1.2
+  min_edge_pp: 2.0
+  price_min_cents: 3
+  price_max_cents: 97
