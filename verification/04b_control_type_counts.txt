@@ -1,0 +1,5 @@
+control_type     n   
+---------------  ----
+subscribed       2181
+_idle_reconnect  725 
+_disconnect      16  

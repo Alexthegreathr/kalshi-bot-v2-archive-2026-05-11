@@ -1,0 +1,3 @@
+id  started_at     stopped_at     stop_reason  kalshi_env  host                watchlist_snapshot                                                          
+--  -------------  -------------  -----------  ----------  ------------------  ----------------------------------------------------------------------------
+1   1777077157737  1777205932045  sigterm      demo        Weatherbot:1710493  ["KXHIGHNY-26APR25-T51", "KXHIGHNY-26APR25-B51.5", "KXHIGHNY-26APR25-B53.5"]

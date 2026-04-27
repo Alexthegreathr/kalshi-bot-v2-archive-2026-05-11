@@ -1,0 +1,16 @@
+# Phase 4 will consume this. Phase 1 only validates it loads cleanly.
+#
+# All money values are integer cents.
+# bankroll_cents is the FIXED denominator for percentage limits.
+# It does NOT auto-update from live balance — change only via scripts/reset_bankroll.py.
+
+bankroll_cents: 12500            # $125.00 — fixed reference, manual reset only
+
+max_position_pct_bankroll: 5     # max single-position size as % of bankroll
+max_total_exposure_pct: 20       # max sum of all open positions as % of bankroll
+                                 # NOTE: phase 4 must group same-day correlated tickers
+                                 # (e.g. all KXHIGHNY-YYMMMDD-* share one underlying)
+
+daily_loss_limit_pct: 10         # halt trading for the day if cumulative loss exceeds this
+min_edge_multiple_of_fees: 2.0   # required edge / fees ratio for any trade
+min_market_volume_24h_usd: 10000 # liquidity floor in dollars (Phase 4 will enforce)

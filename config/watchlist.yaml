@@ -1,0 +1,8 @@
+# Phase 2 collector subscribes to these tickers.
+# These are KXHIGHNY (NYC daily high temperature) markets settling 2026-04-27.
+# Watchlist must be rotated daily — see RUNBOOK.md "Daily watchlist rotation".
+
+tickers:
+  - KXHIGHNY-26APR27-T69       # 70° or above (threshold, low price tier)
+  - KXHIGHNY-26APR27-B66.5     # 66° to 67° (range, high price tier — near mode)
+  - KXHIGHNY-26APR27-B64.5     # 64° to 65° (range, mid-low price tier)

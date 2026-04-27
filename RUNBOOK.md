@@ -1,0 +1,533 @@
+# RUNBOOK
+
+> **STATUS: stub.** This file will be filled out fully in Phase 6.
+> Phase 1 only contains the daily watchlist rotation procedure that was
+> requested up front so the operational pattern is captured early.
+
+## Daily watchlist rotation
+
+KXHIGHNY markets settle daily, so the watchlist in `config/watchlist.yaml`
+must be rotated each morning until Phase 6 implements series-prefix
+auto-discovery.
+
+Run this checklist at the start of each trading day:
+
+1. Verify yesterday's tickers settled correctly. Inspect logs for the
+   settlement event for every ticker that was in the watchlist. Any
+   missing settlement is an investigation flag — do not roll forward
+   until reconciled.
+2. Query the Kalshi API for tomorrow's KXHIGHNY active tickers:
+   ```
+   curl -s "https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXHIGHNY&status=open&limit=50" | jq '.markets[] | {ticker, yes_sub_title, yes_bid_dollars, yes_ask_dollars, volume_fp}'
+   ```
+3. Update `config/watchlist.yaml` with the new ticker set.
+   Prefer markets with mid-range prices and non-trivial volume —
+   avoid markets where bid or ask sits at 0.00 or 0.99.
+4. Stop the market collector, then start it again — the collector does
+   NOT hot-reload `watchlist.yaml`. The new `runs` row records the
+   updated `watchlist_snapshot`, so backtest can tell which tickers
+   were live during which time windows.
+
+   ```
+   kill -TERM $(cat collect.pid) && rm collect.pid
+   nohup .venv/bin/python scripts/collect.py >/dev/null 2>&1 &
+   echo $! > collect.pid
+   ```
+
+   Graceful shutdown typically completes in under 5 seconds; the run
+   row is updated with `stop_reason='sigterm'` and `stopped_at` set.
+   See ["Phase 2 — collector"](#phase-2--collector) for full details.
+5. Verify the new run picked up the new watchlist (note: env-suffixed
+   db filename, e.g. `events_prod.db` for prod):
+
+   ```
+   sqlite3 -header -column data/events_${KALSHI_ENV}.db "
+     SELECT id, datetime(started_at/1000,'unixepoch') AS started,
+            stop_reason, watchlist_snapshot
+     FROM runs ORDER BY id DESC LIMIT 2;
+   "
+   ```
+
+   The latest row should show your new tickers in `watchlist_snapshot`
+   with `stopped_at`/`stop_reason` empty (run still active).
+6. Verify all watchlist tickers are receiving WebSocket events within
+   60 seconds of restart for **active** markets:
+
+   ```
+   sqlite3 -header -column data/events_${KALSHI_ENV}.db "
+     WITH r AS (SELECT id, started_at FROM runs ORDER BY id DESC LIMIT 1)
+     SELECT ticker, channel, COUNT(*) AS n
+     FROM events, r
+     WHERE received_at BETWEEN r.started_at AND r.started_at + 60000
+       AND ticker IS NOT NULL
+     GROUP BY ticker, channel ORDER BY ticker, channel;
+   "
+   ```
+
+   For markets that are legitimately quiet (just-opened, off-hours, or
+   already settled-but-still-listed) it is normal to see only the
+   initial `orderbook_snapshot` and then nothing for many minutes.
+   This is NOT a connection problem — see "Connection liveness vs
+   application silence" below.
+7. (Optional) If you want a fresh forecast cycle right now rather than
+   waiting for the next 6h tick, restart the forecast collector — it
+   runs an immediate fetch on startup:
+
+   ```
+   kill -TERM $(cat forecasts.pid) && rm forecasts.pid
+   nohup .venv/bin/python scripts/collect_forecasts.py \
+       >logs/collect_forecasts_stdout.log 2>&1 &
+   echo $! > forecasts.pid
+   ```
+
+   This is the de facto force-fetch — useful after editing
+   `DEFAULT_MODELS` or when you want fresh data ahead of the cadence.
+8. Check that the risk engine's bankroll figure still matches your
+   intended capital. If it has drifted (it should not — bankroll is
+   manual-only), use `scripts/reset_bankroll.py` to correct it.
+
+## Connection liveness vs application silence
+
+Two distinct failure modes that look superficially similar but mean
+different things:
+
+| Symptom | What it means | What to do |
+|---|---|---|
+| `_disconnect` _control row appears | The WebSocket library's keepalive PING went unanswered for `ping_timeout` seconds, OR the server closed the socket. This is a real connection failure. The collector reconnects with exponential backoff automatically. | Investigate only if rate is unusually high (e.g. >1/hour sustained). One-off `_disconnect` rows during platform incidents (HTTP 503 bursts) are normal. |
+| `_application_silence_warning` _control row appears | All three data channels (`orderbook_delta`, `ticker`, `trade`) went simultaneously silent for >30 minutes while the WebSocket connection was healthy at the protocol level. This is observational — quiet markets are not a connection problem. | No automatic action. Check whether any market in the watchlist has been settled or paused. |
+
+A healthy connection during a quiet period exchanges Kalshi-side
+PING `'heartbeat'` frames every ~10s and our client-side keepalive
+PINGs every 20s — none of which appear in the events table. Genuine
+liveness is a property of the protocol layer, not the application
+data rate.
+
+### Troubleshooting queries
+
+If something seems wrong, run these against `data/events_${KALSHI_ENV}.db`
+(events DB is env-suffixed — `events_prod.db` for prod, `events_demo.db`
+for demo):
+
+```sql
+-- Count of real disconnects in the latest run
+SELECT COUNT(*) FROM events
+WHERE channel='_control'
+  AND json_extract(payload_json, '$.type') = '_disconnect';
+
+-- Distinct error types (look for HTTP 503 clustering = Kalshi-side outage)
+SELECT json_extract(payload_json, '$.error') AS err, COUNT(*) AS n
+FROM events
+WHERE channel='_control'
+  AND json_extract(payload_json, '$.type') = '_disconnect'
+GROUP BY err ORDER BY n DESC;
+
+-- Application silence anomaly events (informational only)
+SELECT datetime(received_at/1000,'unixepoch') AS ts, payload_json
+FROM events
+WHERE channel='_control'
+  AND json_extract(payload_json, '$.type') = '_application_silence_warning'
+ORDER BY received_at;
+
+-- If you ever see `_idle_reconnect` rows, the old (pre-fix) collector
+-- was running. The current collector does not produce these.
+SELECT COUNT(*) FROM events
+WHERE channel='_control'
+  AND json_extract(payload_json, '$.type') = '_idle_reconnect';
+```
+
+## Bankroll changes
+
+Bankroll is set in `config/risk.yaml` as `bankroll_cents` and never
+auto-updates. To change it:
+
+```
+python scripts/reset_bankroll.py --reason "deposited additional $50"
+```
+
+The script prompts for confirmation and appends an audit line to
+`config/bankroll_history.log`.
+
+## Phase 2 — collector
+
+Start the collector:
+
+```
+cd /root/kalshi-bot-v2
+.venv/bin/python scripts/collect.py
+```
+
+It will print a banner showing `KALSHI_ENV`, base URL, key suffix,
+`LIVE_TRADING_ALLOWED` flag, watchlist, and DB path. Logs stream to
+both stdout and `logs/collect.log`. Stop with Ctrl-C — graceful.
+
+To run in background and detach:
+
+```
+nohup .venv/bin/python scripts/collect.py >/dev/null 2>&1 &
+echo $! > collect.pid
+```
+
+Stop the background process:
+
+```
+kill -TERM $(cat collect.pid) && rm collect.pid
+```
+
+After a run completes, verify event capture quality:
+
+```
+.venv/bin/python scripts/verify_collection.py
+```
+
+Reports total events, per-channel breakdown, and per-ticker
+event counts in the ±60min window around each ticker's last seen
+event. Exits non-zero if any watchlist ticker had zero events
+in either window.
+
+## First real reconnect event — verification checklist
+
+The 60-minute Phase 2 validation run did not produce a single
+`_disconnect` _control row, so the live-traffic ping-timeout reconnect
+path has been exercised by unit tests but never by real network
+turbulence. The first time production sees one, do a manual inspection
+to confirm the design behaves correctly under genuine failure.
+
+Trigger: a new `_disconnect`-typed row appears in the events table:
+
+```sql
+SELECT id, datetime(received_at/1000,'unixepoch') AS ts, payload_json
+FROM events
+WHERE channel='_control'
+  AND json_extract(payload_json,'$.type') = '_disconnect'
+ORDER BY received_at DESC LIMIT 5;
+```
+
+For the most recent row, perform all three checks:
+
+### (a) Error class is sensible
+
+The `error` field should name a recognisable transport / protocol
+error class:
+
+- `ConnectionClosedError` — the library's keepalive PING went
+  unanswered for `ping_timeout_s`. Most common, expected.
+- `ConnectionClosedOK` — server closed cleanly (rare; usually a
+  Kalshi platform action).
+- `InvalidStatus` — handshake-time HTTP failure (`HTTP 503` etc).
+  Usually appears in clusters during platform incidents.
+- `OSError` / `TimeoutError` — TCP-level failure.
+
+If the error class is something exotic (assertion, attribute,
+parse error), that points at a code bug rather than a network
+event — investigate the stack trace in `logs/collect.log`.
+
+### (b) Reconnect completed cleanly
+
+Pull the events around the disconnect:
+
+```sql
+WITH discon AS (
+  SELECT id, received_at FROM events
+  WHERE channel='_control'
+    AND json_extract(payload_json,'$.type') = '_disconnect'
+  ORDER BY id LIMIT 1
+)
+SELECT
+  e.id,
+  datetime(e.received_at/1000,'unixepoch') AS ts,
+  e.channel,
+  e.ticker,
+  json_extract(e.payload_json, '$.type') AS type
+FROM events e, discon d
+WHERE e.id BETWEEN d.id - 3 AND d.id + 6
+ORDER BY e.id;
+```
+
+What you should see immediately AFTER the `_disconnect` row:
+
+1. Three new `subscribed`-type `_control` rows (the post-reconnect
+   subscribe acks for orderbook_delta / ticker / trade).
+2. Then `orderbook_snapshot` rows for each watchlist ticker.
+3. Then ordinary `orderbook_delta` / `ticker` / `trade` events resume.
+
+If the sequence breaks (e.g. `_disconnect` is the last row in the
+table, or the next subscribe acks are absent), the reconnect did NOT
+complete and the collector is dead — investigate `logs/collect.log`
+for stack traces.
+
+### (c) No event loss across the boundary
+
+Compute the wall-clock gap between the disconnect and the first
+post-reconnect data event:
+
+```sql
+WITH d AS (
+  SELECT received_at AS ts FROM events
+  WHERE channel='_control'
+    AND json_extract(payload_json,'$.type') = '_disconnect'
+  ORDER BY id LIMIT 1
+),
+nxt AS (
+  SELECT MIN(received_at) AS ts FROM events e, d
+  WHERE e.received_at > d.ts AND e.channel != '_control'
+)
+SELECT (nxt.ts - d.ts) / 1000.0 AS gap_seconds FROM nxt, d;
+```
+
+What "no event loss" means in this design: the post-reconnect
+`orderbook_snapshot` arriving immediately is the recovery — Kalshi
+re-establishes the full book state, so any deltas missed during the
+disconnect are subsumed by the snapshot. **There is no replay or
+sequence-number gap-fill.** This is by design and is acceptable
+because backtest replay starts from snapshots anyway.
+
+Sanity bounds for the gap:
+- Under 5 seconds: trivial reconnect, healthy
+- 5–60 seconds: backoff was triggered (one or more retries)
+- Over 5 minutes: investigate; either Kalshi was down for an extended
+  window or our backoff hit its 60s cap repeatedly. Cross-reference
+  the count of `_disconnect` rows in the same minute window.
+
+### Action after the first inspection
+
+Once you've verified all three points and the collector is healthy,
+add a one-line entry to TECHDEBT.md noting the date and error class
+of the first real disconnect, so future rare cases can be compared
+against the baseline.
+
+## Forecast collector — operations
+
+Independent Open-Meteo poller. Pulls weather forecasts for Central Park
+NYC (the official KXHIGHNY observation site) every 6 hours UTC ±5 min
+jitter. Runs in its own process with its own database. No shared state
+with the market collector — either can be restarted without touching
+the other.
+
+### Start
+
+```
+cd /root/kalshi-bot-v2
+nohup .venv/bin/python scripts/collect_forecasts.py \
+    >logs/collect_forecasts_stdout.log 2>&1 &
+echo $! > forecasts.pid
+```
+
+The startup banner prints to stdout with target location, model list,
+schedule, and database path. An immediate fetch runs on startup so you
+get data right away; the regular 00/06/12/18 UTC cadence kicks in after
+that.
+
+### Stop
+
+```
+kill -TERM $(cat forecasts.pid) && rm forecasts.pid
+```
+
+Graceful: the current cycle finishes, the run row is finalised, the
+process exits 0.
+
+### Inspect
+
+Latest forecast snapshot for daily extremes (one row per model per day):
+
+```
+sqlite3 -header -column "file:data/forecasts_prod.db?mode=ro" "
+SELECT model, target_date, variable, value, forecast_horizon_hours
+FROM forecasts
+WHERE fetched_at = (SELECT MAX(fetched_at) FROM forecasts)
+  AND target_hour IS NULL
+ORDER BY target_date, model, variable;
+"
+```
+
+Row counts by model (sanity check that all 5 models are returning data):
+
+```
+sqlite3 "file:data/forecasts_prod.db?mode=ro" "
+SELECT model, COUNT(*) FROM forecasts GROUP BY model ORDER BY model;
+"
+```
+
+Run history:
+
+```
+sqlite3 -header -column "file:data/forecasts_prod.db?mode=ro" "
+SELECT id, datetime(started_at/1000, 'unixepoch') AS started,
+       datetime(stopped_at/1000, 'unixepoch') AS stopped,
+       stop_reason, kalshi_env, host
+FROM forecast_runs ORDER BY id;
+"
+```
+
+Convergence between models for a specific KXHIGHNY settlement date —
+useful sanity check that forecasts are reasonable:
+
+```
+sqlite3 -header -column "file:data/forecasts_prod.db?mode=ro" "
+SELECT model, value AS forecast_high_F
+FROM forecasts
+WHERE variable = 'temperature_2m_max'
+  AND target_date = '2026-04-26'
+  AND target_hour IS NULL
+  AND fetched_at = (SELECT MAX(fetched_at) FROM forecasts)
+ORDER BY model;
+"
+```
+
+### Cross-collector queries
+
+Both collectors stamp run rows with `kalshi_env` and (on graceful
+shutdown) `stop_reason='sigterm'`. To see all runs across both
+collectors in one place, use SQLite's `ATTACH DATABASE`:
+
+```
+sqlite3 -header -column "file:data/events_prod.db?mode=ro" "
+ATTACH DATABASE 'file:data/forecasts_prod.db?mode=ro' AS f;
+
+SELECT 'market' AS collector, id, kalshi_env,
+       datetime(started_at/1000, 'unixepoch') AS started,
+       datetime(stopped_at/1000, 'unixepoch') AS stopped,
+       (stopped_at - started_at) / 1000 / 60.0 AS duration_min,
+       stop_reason
+FROM main.runs
+WHERE started_at >= strftime('%s','now','-7 days') * 1000
+
+UNION ALL
+
+SELECT 'forecast' AS collector, id, kalshi_env,
+       datetime(started_at/1000, 'unixepoch') AS started,
+       datetime(stopped_at/1000, 'unixepoch') AS stopped,
+       (stopped_at - started_at) / 1000 / 60.0 AS duration_min,
+       stop_reason
+FROM f.forecast_runs
+WHERE started_at >= strftime('%s','now','-7 days') * 1000
+
+ORDER BY started DESC;
+"
+```
+
+Use this when triaging "did anything restart unexpectedly?" — abandoned
+or `crash:*` rows on either collector are the signal worth investigating.
+
+### Failure modes
+
+- Single-model fetch failure: 3 attempts with exponential backoff,
+  then logs WARNING with the error class and skips that model for
+  this cycle. Other models still complete. Next cycle 6h later
+  retries from scratch.
+- Sustained Open-Meteo outage: every cycle logs WARNINGs but the
+  service keeps running and tries again at the next tick. No data
+  for outage windows; backtest must accept gaps in
+  `forecasts.fetched_at`.
+- See `TECHDEBT.md` for the contingency plan if Open-Meteo's free
+  tier is rate-limited or removed.
+
+## Phase 6 will add
+
+- Manual flatten procedure
+- Log inspection cheatsheet
+- Error message catalog
+- Pre-flight check usage
+
+---
+
+## Appendix: Operator intuition — settlement-day price discovery
+
+This appendix is **observational, not operational**. It records what the
+real trade tape looked like on actual settlement days so future operators
+(and future-you) don't have to re-derive intuitions about how KXHIGHNY
+markets price-discover. Update it as more settlement days accumulate;
+single-day data is suggestive at best.
+
+### What we learned from KXHIGHNY-26APR26-B57.5
+
+B57.5 (the "57° to 58°" range) settled YES on 2026-04-26 — Central Park
+hit a high of 57°F at 4:38 PM EDT per the NWS daily climate report
+(`CLINYC` issued 2026-04-27 02:19 EDT). The market was open from 10:14 AM
+ET until 11:59 PM ET on 2026-04-26 (close = 04:59 UTC on 2026-04-27).
+
+We have full per-trade event capture for the day (run id=1, 300,805
+events). The 15-minute volume-weighted price progression looked like:
+
+| ET time | yes_price (avg) | trades / 15min | Phase |
+|---|---|---|---|
+| 10:18 AM | 0.486 | 30 | Open — priced near coin flip |
+| 12:28 PM | 0.552 | 44 | Slow morning drift |
+| 2:00 PM | 0.568 | 77 | Wider 0.38–0.64 range; uncertainty still high |
+| 3:42 PM | 0.616 | 59 | Climbing as afternoon temp data trickles in |
+| **4:03 PM** | **0.719** | **40** | **Break above 0.70 — peak temp imminent** |
+| **4:23 PM** | **0.808** | **100** | **Volume spike (highest of the day) on real-temp confirmation** |
+| 4:50 PM | 0.915 | 80 | Convergence within ~12 min of the actual 4:38 PM peak |
+| 6:04 PM | 0.934 | 35 | Settled into the 0.92–0.97 zone |
+| 7:53 PM | 0.979 | 23 | Locked at 0.99 |
+| 8 PM ET → close | 0.990 | flat (~50 trades total) | Pure liquidation |
+
+The actual peak temperature was observed by NWS at **4:38 PM ET**.
+Within **12 minutes** the market had moved from 0.72 to 0.92 — fastest
+repricing of the day. Within **75 minutes** it was at 0.99 and never
+moved again.
+
+### What the curve implies for strategy
+
+These are hypotheses to test in Phase 3 backtest, not rules to encode
+in production:
+
+1. **Price discovery is bimodal.** Pre-3:30 PM ET, the market reflects
+   forecast consensus — a probability distribution over possible highs.
+   Post-3:30 PM ET, the market reflects observation — what the
+   thermometer is actually doing right now. The transition window
+   (~3:30–6:00 PM ET) is where the bulk of the day's price movement
+   happens.
+
+2. **Forecast-based edge concentrates in the morning-to-early-afternoon
+   window.** If our forecast ensemble disagrees with the market's
+   implied probability before observations start dominating (~3:30 PM ET),
+   that disagreement is our entry signal. After 4:30 PM ET the market
+   knows things our forecast can't — chasing it is hopeless.
+
+3. **The convergence is fast.** A position entered at 0.50 in the
+   morning and held through settlement gained 0.49 — but most of the
+   move happened in the final 90 minutes of the trading day. Holding
+   through the convergence window with size requires either correct
+   directional conviction (bot signal) or accepting heavy late-day
+   volatility.
+
+4. **Volume is the convergence-onset signal.** The 100-trade 15-min
+   bucket at 4:23 PM ET was the single most active window of the day,
+   exactly matching peak-temperature realization. A simple "are we in
+   the convergence window yet?" detector could probably watch for a
+   volume regime shift on the watchlist tickers.
+
+5. **Final-hour trading is liquidation, not opinion.** Eight trades
+   in the last 60 minutes, all at 0.99, all `taker_side='no'` (sellers
+   of YES converting). No price discovery is happening here — these
+   are positions getting closed before the close. Don't infer anything
+   from final-hour tape.
+
+### Caveats
+
+- This is **one day, one market, one weather pattern** (cool, partly
+  cloudy, low intra-day temperature variance). Days with bigger
+  uncertainty (clouds breaking late, frontal passage near the peak
+  hour, strong sea-breeze influence) likely show wider intraday ranges
+  and slower convergence. Re-test these intuitions on each new
+  settlement day before relying on them.
+- The 26APR26 trading day ran from 10:14 AM ET — the collector started
+  mid-morning, so the very-early-morning tape is missing. Future days
+  with the collector running pre-open will tell us whether the same
+  curve shape holds at the open.
+- We have no demo-environment baseline yet, so we can't tell whether
+  the fast post-peak convergence is intrinsic to KXHIGHNY or a quirk
+  of this particular market's liquidity profile.
+- Settlement was **3 hours after** the peak temp (peak 4:38 PM, close
+  04:59 UTC = 11:59 PM ET). That's a long quiet tail of low-information
+  trading — the silence warnings we logged from 05:30 UTC onward
+  reflect this, not a problem.
+
+Update this appendix when:
+- A new settlement day has data that contradicts or refines any of the
+  five hypotheses above.
+- Phase 3 backtest produces quantitative evidence for or against any
+  of them.
+- The watchlist expands beyond KXHIGHNY (the curve shape may be
+  series-specific).

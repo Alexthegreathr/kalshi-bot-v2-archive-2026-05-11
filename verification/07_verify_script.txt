@@ -1,0 +1,36 @@
+========================================================================
+  RUN #1  env=demo  host=Weatherbot:1710493
+========================================================================
+  started_at  : 2026-04-25 00:32:37 UTC
+  stopped_at  : 2026-04-26 12:18:52 UTC
+  duration    : 35.77 h (128774 s)
+  stop_reason : sigterm
+  watchlist   : ['KXHIGHNY-26APR25-T51', 'KXHIGHNY-26APR25-B51.5', 'KXHIGHNY-26APR25-B53.5']
+
+Total events in window : 8815
+
+Channel breakdown:
+  orderbook_delta               5,185
+  _control                      2,922
+  ticker                          663
+  trade                            45
+
+Per-ticker settlement-adjacent windows (±60 min around last seen event):
+
+  KXHIGHNY-26APR25-T51
+    last event   : 2026-04-26 12:18:20 UTC
+    before (60m) :     40 events
+    after  (60m) :      1 events
+
+  KXHIGHNY-26APR25-B51.5
+    last event   : 2026-04-26 12:18:20 UTC
+    before (60m) :     40 events
+    after  (60m) :      1 events
+
+  KXHIGHNY-26APR25-B53.5
+    last event   : 2026-04-26 12:18:20 UTC
+    before (60m) :     40 events
+    after  (60m) :      1 events
+
+========================================================================
+VERIFY PASSED: every watchlist ticker has settlement-adjacent events
