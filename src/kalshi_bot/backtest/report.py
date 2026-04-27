@@ -243,6 +243,15 @@ def _render_drawdown(dd: DrawdownResult) -> str:
             f"- as % of peak:  {dd.max_drawdown_pct_of_peak * 100:.2f}%"
         )
     else:
-        lines.append("- as % of peak:  N/A (peak ≤ 0)")
+        # Peak was non-positive — pct undefined. Surface the reason
+        # rather than just "N/A" so a reader doesn't have to read
+        # the metric docstring to understand what they're seeing.
+        lines.append(
+            f"- as % of peak:  undefined (peak was {dd.peak_cents:+}¢ — "
+            f"net realized P&L was non-positive throughout the run, so "
+            f"there is no positive peak to express the drawdown "
+            f"against; max drawdown of {dd.max_drawdown_cents}¢ is "
+            f"the absolute figure)"
+        )
     lines.append(f"- curve points:  {len(dd.curve)}")
     return "\n".join(lines)

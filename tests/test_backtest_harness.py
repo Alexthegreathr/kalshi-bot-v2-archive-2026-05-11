@@ -860,6 +860,107 @@ def test_per_position_cap_uses_static_bankroll_after_settlements(
     assert result.final_portfolio.bankroll_cents == 10000
 
 
+# ===== market data warmup window =====
+
+
+class _ProbeStrategy:
+    """Records every TickContext.market_state.snapshots size it sees."""
+
+    def __init__(self) -> None:
+        self.snapshot_counts: list[int] = []
+        self.first_tick_ticker: str | None = None
+        self.first_tick_bid: int | None = None
+        self.first_tick_ask: int | None = None
+
+    def name(self) -> str:
+        return "probe"
+
+    def on_tick(self, ctx: TickContext) -> list[TradeIntent]:
+        n = len(ctx.market_state.snapshots)
+        self.snapshot_counts.append(n)
+        if self.first_tick_ticker is None and n > 0:
+            ticker, snap = next(iter(ctx.market_state.snapshots.items()))
+            self.first_tick_ticker = ticker
+            self.first_tick_bid = snap.yes_bid_cents
+            self.first_tick_ask = snap.yes_ask_cents
+        return []
+
+
+def test_warmup_window_populates_market_state_at_first_tick(
+    tmp_path: Path,
+) -> None:
+    """Regression: a backtest where the only ticker activity is in the
+    warmup window (no events within [start_ms, end_ms]). The strategy
+    MUST see populated MarketState at the first tick.
+
+    Setup:
+      - start_ms = 2_000_000, end_ms = 2_010_000 (10s window)
+      - market_data_warmup_seconds = 60 (60s warmup)
+      - ticker event at 1_999_500 (in warmup, NOT in main window)
+      - no events inside [2_000_000, 2_010_000]
+    """
+    probe = _ProbeStrategy()
+    inputs = _build_inputs(
+        tmp_path, strategy=probe,
+        start_ms=2_000_000, end_ms=2_010_000,
+        config=BacktestConfig(
+            cadence_seconds=1,
+            fill_model="pessimistic",
+            bankroll_cents=10000,
+            max_position_pct_bankroll=0.10,
+            max_total_exposure_pct=0.20,
+            live_threshold=ThresholdSet(2.0, 5.0, 5, 95),
+            shadow_threshold=ThresholdSet(1.2, 2.0, 3, 97),
+            market_data_warmup_seconds=60,  # 60s warmup
+        ),
+    )
+    # Ticker event in warmup window (received_at < start_ms but
+    # within start_ms - 60s).
+    _insert_ticker_event(
+        inputs.events_db,
+        ticker="KXHIGHNY-26APR27-T1",
+        yes_bid="0.41", yes_ask="0.45",
+        received_at=1_999_500,
+    )
+    run(inputs)
+    # First tick at start_ms=2_000_000 sees the warmup event because
+    # 1_999_500 < 2_000_000.
+    assert probe.first_tick_ticker == "KXHIGHNY-26APR27-T1"
+    assert probe.first_tick_bid == 41
+    assert probe.first_tick_ask == 45
+
+
+def test_warmup_zero_means_no_lookback(tmp_path: Path) -> None:
+    """Setting market_data_warmup_seconds=0 reverts to the old
+    behavior: events before start_ms are not loaded."""
+    probe = _ProbeStrategy()
+    inputs = _build_inputs(
+        tmp_path, strategy=probe,
+        start_ms=2_000_000, end_ms=2_005_000,
+        config=BacktestConfig(
+            cadence_seconds=1,
+            fill_model="pessimistic",
+            bankroll_cents=10000,
+            max_position_pct_bankroll=0.10,
+            max_total_exposure_pct=0.20,
+            live_threshold=ThresholdSet(2.0, 5.0, 5, 95),
+            shadow_threshold=ThresholdSet(1.2, 2.0, 3, 97),
+            market_data_warmup_seconds=0,
+        ),
+    )
+    # Ticker event before start_ms — should NOT be loaded with warmup=0.
+    _insert_ticker_event(
+        inputs.events_db,
+        ticker="KXHIGHNY-26APR27-T1",
+        yes_bid="0.41", yes_ask="0.45",
+        received_at=1_999_500,
+    )
+    run(inputs)
+    # First tick (and every tick) has empty market_state — warmup
+    # didn't pull the pre-start event.
+    assert probe.first_tick_ticker is None
+
+
 # ===== input validation =====
 
 

@@ -12,6 +12,18 @@
 # by the replay layer for fill-simulation and state reconstruction.
 cadence_seconds: 60
 
+# Market-data warmup window. The replay layer loads market events
+# from (start_ms - market_data_warmup_seconds * 1000) up to end_ms,
+# but the strategy is NEVER invoked at any tick before start_ms. The
+# warmup data is used purely to populate MarketState (top-of-book +
+# last trade per ticker) so the very first tick at start_ms already
+# has a sensible market view rather than empty snapshots.
+#
+# Default 86400s = 24h: more than enough to capture the most recent
+# ticker event for any liquid market. Forecast lookback is fixed at
+# 7 days separately (per the brief).
+market_data_warmup_seconds: 86400
+
 # Fill model. Only "pessimistic" is implemented in Phase 3a — a limit
 # order fills only if a real public_trade event in the historical data
 # crosses the limit price during (intent_time, next_tick_time]. Fill

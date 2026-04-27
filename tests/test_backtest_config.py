@@ -20,6 +20,7 @@ fill_model: pessimistic
 bankroll_cents: 12500
 max_position_pct_bankroll: 0.10
 max_total_exposure_pct: 0.20
+market_data_warmup_seconds: 86400
 live_threshold:
   min_edge_multiple_of_fees: 2.0
   min_edge_pp: 5.0
@@ -103,6 +104,33 @@ def test_rejects_aggregate_cap_below_per_position_cap(tmp_path: Path) -> None:
         "max_total_exposure_pct: 0.05",
     )
     with pytest.raises(BacktestConfigError, match="max_total_exposure_pct"):
+        load_backtest_config(_write(tmp_path, body))
+
+
+def test_warmup_seconds_optional_with_default(tmp_path: Path) -> None:
+    """Older config files predating the warmup field still load —
+    market_data_warmup_seconds defaults to 86400 (24h)."""
+    body = _drop_top_level_key(_VALID_YAML, "market_data_warmup_seconds")
+    cfg = load_backtest_config(_write(tmp_path, body))
+    assert cfg.market_data_warmup_seconds == 86400
+
+
+def test_warmup_seconds_can_be_zero(tmp_path: Path) -> None:
+    """Setting to 0 disables warmup entirely (replay starts at start_ms)."""
+    body = _VALID_YAML.replace(
+        "market_data_warmup_seconds: 86400",
+        "market_data_warmup_seconds: 0",
+    )
+    cfg = load_backtest_config(_write(tmp_path, body))
+    assert cfg.market_data_warmup_seconds == 0
+
+
+def test_rejects_negative_warmup_seconds(tmp_path: Path) -> None:
+    body = _VALID_YAML.replace(
+        "market_data_warmup_seconds: 86400",
+        "market_data_warmup_seconds: -1",
+    )
+    with pytest.raises(BacktestConfigError, match="market_data_warmup_seconds"):
         load_backtest_config(_write(tmp_path, body))
 
 

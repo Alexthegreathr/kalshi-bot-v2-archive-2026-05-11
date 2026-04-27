@@ -181,10 +181,18 @@ def run(inputs: HarnessInputs) -> BacktestResult:
 
     # ---- pre-load market + forecast tape ----
     lookback_ms = _FORECAST_LOOKBACK_DAYS * 24 * 3600 * _MS_PER_SECOND
+    market_warmup_ms = (
+        inputs.config.market_data_warmup_seconds * _MS_PER_SECOND
+    )
+    # Market data warmup: load events from before start_ms so the first
+    # tick has a populated MarketState. The strategy is NEVER invoked
+    # at any tick before start_ms — the warmup is purely for state
+    # reconstruction. The lookahead invariant (data ts < now_ms) still
+    # filters everything correctly at tick-time.
     ticker_updates, trade_events = load_market_data(
         events_db=inputs.events_db,
         watchlist=list(inputs.watchlist),
-        start_ms=inputs.start_ms,
+        start_ms=inputs.start_ms - market_warmup_ms,
         end_ms=inputs.end_ms,
     )
     forecast_rows = load_forecast_rows(

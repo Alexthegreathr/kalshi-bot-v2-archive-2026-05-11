@@ -89,11 +89,17 @@ class BacktestConfig:
     max_total_exposure_pct: float
     live_threshold: ThresholdSet
     shadow_threshold: ThresholdSet
+    market_data_warmup_seconds: int = 86400
 
     def __post_init__(self) -> None:
         if self.cadence_seconds <= 0:
             raise BacktestConfigError(
                 f"cadence_seconds must be > 0, got {self.cadence_seconds}"
+            )
+        if self.market_data_warmup_seconds < 0:
+            raise BacktestConfigError(
+                f"market_data_warmup_seconds must be >= 0, got "
+                f"{self.market_data_warmup_seconds}"
             )
         if self.fill_model not in _VALID_FILL_MODELS:
             raise BacktestConfigError(
@@ -168,6 +174,8 @@ _REQUIRED_TOP_LEVEL_KEYS: Final[tuple[str, ...]] = (
     "live_threshold",
     "shadow_threshold",
 )
+# market_data_warmup_seconds is OPTIONAL — defaults to 86400 if absent.
+# Older config files predating this field still load.
 _REQUIRED_THRESHOLD_KEYS: Final[tuple[str, ...]] = (
     "min_edge_multiple_of_fees",
     "min_edge_pp",
@@ -194,6 +202,11 @@ def load_backtest_config(path: Path) -> BacktestConfig:
     shadow = _parse_threshold(
         raw["shadow_threshold"], context="shadow_threshold"
     )
+    warmup = (
+        _int(raw, "market_data_warmup_seconds")
+        if "market_data_warmup_seconds" in raw
+        else 86400
+    )
     return BacktestConfig(
         cadence_seconds=_int(raw, "cadence_seconds"),
         fill_model=_str(raw, "fill_model"),  # type: ignore[arg-type]
@@ -202,6 +215,7 @@ def load_backtest_config(path: Path) -> BacktestConfig:
         max_total_exposure_pct=_float(raw, "max_total_exposure_pct"),
         live_threshold=live,
         shadow_threshold=shadow,
+        market_data_warmup_seconds=warmup,
     )
 
 
