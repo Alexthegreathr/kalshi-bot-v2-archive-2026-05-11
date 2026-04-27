@@ -254,12 +254,25 @@ class Position:
 
     ``contracts`` is always positive. Going "short YES" on Kalshi is
     achieved by buying NO, which produces a ``side="no"`` position.
+
+    ``cost_basis_cents`` is the sum of all buy-side cash outlays
+    (price × contracts) accumulated as the position was extended.
+    No "average entry price" is stored or computed internally — that
+    introduces an integer-cent floor on every extend, which would
+    bias realized P&L on closes. Instead, the harness divides the
+    cost basis once at close time:
+
+        portion_closed = cost_basis_cents * closed_contracts // total_contracts
+        realized_pnl   = proceeds - portion_closed - fee
+
+    The single floor in ``portion_closed`` is the only rounding;
+    closes don't accumulate residue across position extends.
     """
 
     ticker: str
     side: Side
     contracts: int
-    avg_entry_price_cents: int
+    cost_basis_cents: int
 
     def __post_init__(self) -> None:
         if not self.ticker:
@@ -268,11 +281,28 @@ class Position:
             raise ValueError(f"side must be 'yes' or 'no', got {self.side!r}")
         if self.contracts <= 0:
             raise ValueError(f"contracts must be > 0, got {self.contracts}")
-        if not (1 <= self.avg_entry_price_cents <= 99):
+        if self.cost_basis_cents < self.contracts:
             raise ValueError(
-                f"avg_entry_price_cents must be in [1, 99], got "
-                f"{self.avg_entry_price_cents}"
+                f"cost_basis_cents must be >= contracts (each contract costs "
+                f"at least 1¢); got cost_basis_cents={self.cost_basis_cents}, "
+                f"contracts={self.contracts}"
             )
+        # Implied per-contract average is cost_basis_cents/contracts.
+        # It must lie in [1, 99] cents.
+        # Lower bound checked via cost_basis_cents >= contracts above.
+        # Upper bound: cost_basis_cents <= 99 * contracts.
+        if self.cost_basis_cents > 99 * self.contracts:
+            raise ValueError(
+                f"cost_basis_cents implies avg > 99¢; got "
+                f"{self.cost_basis_cents} on {self.contracts} contracts"
+            )
+
+    @property
+    def implied_avg_entry_price_cents(self) -> int:
+        """Reporting-only floor of cost basis ÷ contracts. NEVER use for
+        P&L math — that's the bias we eliminated. Use ``cost_basis_cents``
+        directly in calculations."""
+        return self.cost_basis_cents // self.contracts
 
 
 @dataclass(frozen=True)

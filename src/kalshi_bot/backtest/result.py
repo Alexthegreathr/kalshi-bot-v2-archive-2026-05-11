@@ -99,16 +99,25 @@ class SettlementRecord:
     """A settlement applied to one (ticker, side) position, closing it.
 
     ``realized_pnl_cents`` is computed at apply time as:
-      contracts * (settlement_value_cents - avg_entry_price_cents) − fees_already_paid
-    ``fees_already_paid`` is captured at fill time, not here, so this
-    record only reports the settlement-side delta.
+      ``payout_cents - cost_basis_cents``
+
+    Where ``payout_cents`` = ``contracts * settlement_value_cents`` for
+    YES/NO results, or ``cost_basis_cents`` itself (refund) for void.
+    No ``avg_entry_price_cents`` is stored — that introduces an
+    integer-cent floor whose residue would bias closing P&L. Cost
+    basis is the source of truth; the implied per-contract average
+    is reporting-derivable as ``cost_basis_cents // contracts``.
+
+    Fees on the opening fills are recorded in their FillRecords and
+    are NOT subtracted from this settlement's realized_pnl_cents.
+    Settlement P&L here = settlement-side gain only.
     """
 
     settled_at_ms: int
     ticker: str
     side: Side
     contracts: int
-    avg_entry_price_cents: int
+    cost_basis_cents: int
     settlement_result: str  # 'yes' / 'no' / 'void'
     settlement_value_cents: int
     realized_pnl_cents: int

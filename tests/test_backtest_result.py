@@ -118,6 +118,7 @@ def _config() -> BacktestConfig:
         fill_model="pessimistic",
         bankroll_cents=12500,
         max_position_pct_bankroll=0.10,
+        max_total_exposure_pct=0.30,
         live_threshold=ThresholdSet(2.0, 5.0, 5, 95),
         shadow_threshold=ThresholdSet(1.2, 2.0, 3, 97),
     )
@@ -133,7 +134,7 @@ def _portfolio() -> PortfolioState:
                 ticker="KXHIGHNY-26APR27-B66.5",
                 side="yes",
                 contracts=5,
-                avg_entry_price_cents=42,
+                cost_basis_cents=210,  # 5 contracts @ 42¢
             ),
         },
     )
@@ -170,10 +171,10 @@ def _result() -> BacktestResult:
                 ticker="KXHIGHNY-26APR27-B66.5",
                 side="yes",
                 contracts=5,
-                avg_entry_price_cents=42,
+                cost_basis_cents=210,  # 5 contracts @ 42¢
                 settlement_result="yes",
                 settlement_value_cents=100,
-                realized_pnl_cents=290,
+                realized_pnl_cents=290,  # 500 payout - 210 cost basis
                 is_live=True,
             ),
         ),
@@ -208,9 +209,9 @@ def test_to_json_sort_keys_so_ordering_is_canonical() -> None:
         bankroll_cents=10000,
         positions={
             ("A", "yes"): Position(ticker="A", side="yes", contracts=1,
-                                    avg_entry_price_cents=50),
+                                    cost_basis_cents=50),
             ("B", "no"): Position(ticker="B", side="no", contracts=2,
-                                   avg_entry_price_cents=40),
+                                   cost_basis_cents=80),
         },
     )
     s2 = PortfolioState(
@@ -219,9 +220,9 @@ def test_to_json_sort_keys_so_ordering_is_canonical() -> None:
         bankroll_cents=10000,
         positions={
             ("B", "no"): Position(ticker="B", side="no", contracts=2,
-                                   avg_entry_price_cents=40),
+                                   cost_basis_cents=80),
             ("A", "yes"): Position(ticker="A", side="yes", contracts=1,
-                                    avg_entry_price_cents=50),
+                                    cost_basis_cents=50),
         },
     )
     canonical_1 = json.dumps(_to_canonical(s1), sort_keys=True)

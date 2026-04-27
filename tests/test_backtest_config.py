@@ -19,6 +19,7 @@ cadence_seconds: 60
 fill_model: pessimistic
 bankroll_cents: 12500
 max_position_pct_bankroll: 0.10
+max_total_exposure_pct: 0.20
 live_threshold:
   min_edge_multiple_of_fees: 2.0
   min_edge_pp: 5.0
@@ -82,6 +83,7 @@ def test_rejects_non_mapping_root(tmp_path: Path) -> None:
         "fill_model",
         "bankroll_cents",
         "max_position_pct_bankroll",
+        "max_total_exposure_pct",
         "live_threshold",
         "shadow_threshold",
     ],
@@ -89,6 +91,27 @@ def test_rejects_non_mapping_root(tmp_path: Path) -> None:
 def test_rejects_missing_top_level_key(tmp_path: Path, drop_key: str) -> None:
     body = _drop_top_level_key(_VALID_YAML, drop_key)
     with pytest.raises(BacktestConfigError, match=drop_key):
+        load_backtest_config(_write(tmp_path, body))
+
+
+def test_rejects_aggregate_cap_below_per_position_cap(tmp_path: Path) -> None:
+    """If max_total_exposure_pct < max_position_pct_bankroll the
+    per-position cap could never be the binding constraint, which is
+    incoherent."""
+    body = _VALID_YAML.replace(
+        "max_total_exposure_pct: 0.20",
+        "max_total_exposure_pct: 0.05",
+    )
+    with pytest.raises(BacktestConfigError, match="max_total_exposure_pct"):
+        load_backtest_config(_write(tmp_path, body))
+
+
+def test_rejects_aggregate_cap_above_one(tmp_path: Path) -> None:
+    body = _VALID_YAML.replace(
+        "max_total_exposure_pct: 0.20",
+        "max_total_exposure_pct: 1.5",
+    )
+    with pytest.raises(BacktestConfigError, match="max_total_exposure_pct"):
         load_backtest_config(_write(tmp_path, body))
 
 

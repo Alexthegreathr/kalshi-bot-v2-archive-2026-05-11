@@ -3,6 +3,28 @@
 This is the trust-layer engine. Every backtest result the user ever
 looks at flows through it. Correctness > everything else.
 
+## Buys vs sells
+
+Thresholds are a safety net for **new exposure** — the harness applies
+them to every BUY intent and tags each "live", "shadow_only", or
+"rejected". Sells are **position management** — the strategy is
+responsible for deciding whether selling is a good idea given its
+own view of the contract. The harness only validates structural
+correctness on sells:
+
+  - Matching position must exist (else ``rejection_reason=
+    "no_position_to_close"`` per Q7).
+  - Fill quantity cannot exceed position size (defensive raise from
+    ``_apply_fill`` if the router contract is somehow violated).
+  - Limit price must be in [1, 99] (enforced at TradeIntent
+    construction).
+
+This means a strategy can choose to take a profit at any price — the
+harness will not refuse, even if the sell crystallises a worse-than-
+fair-value exit. That's a deliberate choice: forcing thresholds on
+exits would conflict with a strategy that wants to harvest realised
+profit before settlement uncertainty resolves.
+
 ## Tick loop
 
 For each tick at ``cadence_seconds`` intervals from ``start_ms`` to
@@ -174,8 +196,13 @@ def run(inputs: HarnessInputs) -> BacktestResult:
     settlements_log: list[SettlementRecord] = []
 
     cadence_ms = inputs.config.cadence_seconds * _MS_PER_SECOND
-    cap_cents = int(
+    # Both caps are computed ONCE at run start from the configured bankroll.
+    # They do NOT float with realized P&L — see config docstring.
+    per_position_cap_cents = int(
         inputs.config.bankroll_cents * inputs.config.max_position_pct_bankroll
+    )
+    aggregate_cap_cents = int(
+        inputs.config.bankroll_cents * inputs.config.max_total_exposure_pct
     )
 
     # ---- tick loop ----
@@ -261,9 +288,9 @@ def run(inputs: HarnessInputs) -> BacktestResult:
                 fillables.append((intent, None))
                 continue
 
-            # BUY: position-cap check first.
+            # BUY: per-position cap check.
             cost = intent.limit_price_cents * intent.size_contracts
-            if cost > cap_cents:
+            if cost > per_position_cap_cents:
                 intents_log.append(
                     IntentRecord(
                         tick_now_ms=now_ms,
@@ -271,7 +298,42 @@ def run(inputs: HarnessInputs) -> BacktestResult:
                         classification=None,
                         rejection_reason=(
                             f"position_cap_exceeded "
-                            f"(cost={cost} > cap={cap_cents})"
+                            f"(cost={cost} > cap={per_position_cap_cents})"
+                        ),
+                    )
+                )
+                continue
+
+            # BUY: aggregate exposure cap, correlation-aware. Sum the
+            # cost basis of all open positions in the same correlation
+            # group as this intent's ticker, plus already-queued buys
+            # for this tick (so multi-intent ticks can't sneak past
+            # the cap by being evaluated independently).
+            group = correlation_group(intent.ticker)
+            existing_group_exposure = _sum_group_exposure(
+                portfolio, group
+            )
+            queued_group_exposure = sum(
+                i.limit_price_cents * i.size_contracts
+                for i, _cls in fillables
+                if i.direction == "buy"
+                and correlation_group(i.ticker) == group
+            )
+            total_after = (
+                existing_group_exposure + queued_group_exposure + cost
+            )
+            if total_after > aggregate_cap_cents:
+                intents_log.append(
+                    IntentRecord(
+                        tick_now_ms=now_ms,
+                        intent=intent,
+                        classification=None,
+                        rejection_reason=(
+                            f"aggregate_exposure_cap_exceeded "
+                            f"(group={group!r} "
+                            f"existing={existing_group_exposure} "
+                            f"queued={queued_group_exposure} "
+                            f"this={cost} > cap={aggregate_cap_cents})"
                         ),
                     )
                 )
@@ -362,6 +424,40 @@ def _ticker_to_series(ticker: str) -> str:
     return ticker.split("-", 1)[0]
 
 
+def correlation_group(ticker: str) -> str:
+    """Group tickers that share a settlement underlying.
+
+    For KXHIGHNY-26APR27-B66.5 → 'KXHIGHNY-26APR27'. The two-component
+    prefix matches Kalshi's event_ticker concept: same series, same
+    settlement date. Markets with different strike levels at the same
+    settlement are perfectly correlated for risk purposes — three
+    positions of $6 each in correlated tickers is $18 of real risk,
+    not three independent $6 risks.
+
+    For tickers with non-standard structure (only one or zero dashes,
+    or series with multi-component event_tickers like a hypothetical
+    'KXBTC-15M-2026MAR15-T100K'), this falls back to the leading two
+    components or the full ticker. Tracked in TECHDEBT.md when we
+    expand the watchlist beyond KXHIGHNY.
+    """
+    parts = ticker.split("-")
+    if len(parts) >= 2:
+        return f"{parts[0]}-{parts[1]}"
+    return ticker
+
+
+def _sum_group_exposure(
+    portfolio: PortfolioState, group: str
+) -> int:
+    """Sum the cost basis of all open positions whose ticker belongs
+    to ``group``. Used for the aggregate-exposure cap check."""
+    total = 0
+    for (ticker, _side), pos in portfolio.positions.items():
+        if correlation_group(ticker) == group:
+            total += pos.cost_basis_cents
+    return total
+
+
 def _drain_settlements_due(
     portfolio: PortfolioState,
     pending: list[Settlement],
@@ -401,7 +497,10 @@ def _apply_settlement(
       - YES position, result='no'  → 0 cents
       - NO  position, result='yes' → 0 cents
       - NO  position, result='no'  → 100 cents
-      - Either side, result='void' → entry-price refund (no P&L change)
+      - Either side, result='void' → cost-basis refund (no P&L change)
+
+    Realized P&L: ``payout - cost_basis_cents`` (single arithmetic
+    step on integer cents — no rounding, no accumulated bias).
     """
     new_positions: dict[tuple[str, Side], Position] = dict(portfolio.positions)
     cash_delta = 0
@@ -414,8 +513,8 @@ def _apply_settlement(
             continue
 
         if sett.result == "void":
-            # Refund the entry price; no realized P&L impact.
-            payout = pos.contracts * pos.avg_entry_price_cents
+            # Refund the cost basis exactly; no realized P&L impact.
+            payout = pos.cost_basis_cents
         elif (side == "yes" and sett.result == "yes") or (
             side == "no" and sett.result == "no"
         ):
@@ -423,7 +522,7 @@ def _apply_settlement(
         else:
             payout = 0
 
-        position_realized = payout - pos.contracts * pos.avg_entry_price_cents
+        position_realized = payout - pos.cost_basis_cents
         cash_delta += payout
         realized_delta += position_realized
 
@@ -438,7 +537,7 @@ def _apply_settlement(
                 ticker=sett.ticker,
                 side=side,  # type: ignore[arg-type]
                 contracts=pos.contracts,
-                avg_entry_price_cents=pos.avg_entry_price_cents,
+                cost_basis_cents=pos.cost_basis_cents,
                 settlement_result=sett.result,
                 settlement_value_cents=(
                     100 if (side == "yes" and sett.result == "yes")
@@ -491,7 +590,8 @@ def _apply_fill(
     realized = portfolio.realized_pnl_cents
 
     if intent.direction == "buy":
-        cost = fill.fill_price_cents * fill.filled_contracts + fee_cents
+        buy_outlay = fill.fill_price_cents * fill.filled_contracts
+        cost = buy_outlay + fee_cents
         cash -= cost
         existing = new_positions.get(key)
         if existing is None:
@@ -499,25 +599,15 @@ def _apply_fill(
                 ticker=intent.ticker,
                 side=intent.side,
                 contracts=fill.filled_contracts,
-                avg_entry_price_cents=fill.fill_price_cents,
+                cost_basis_cents=buy_outlay,
             )
         else:
-            total_contracts = existing.contracts + fill.filled_contracts
-            total_cost = (
-                existing.contracts * existing.avg_entry_price_cents
-                + fill.filled_contracts * fill.fill_price_cents
-            )
-            # Integer division — sub-cent average prices are not representable
-            # so we round down to the nearest cent. This is a 1-cent-or-less
-            # bias in the cost basis recorded for future settlement P&L; the
-            # difference is captured in the realized P&L of subsequent
-            # closes (as a small rounding residue).
-            new_avg = total_cost // total_contracts
+            # Cost basis is summed exactly — no per-extend rounding.
             new_positions[key] = Position(
                 ticker=intent.ticker,
                 side=intent.side,
-                contracts=total_contracts,
-                avg_entry_price_cents=new_avg,
+                contracts=existing.contracts + fill.filled_contracts,
+                cost_basis_cents=existing.cost_basis_cents + buy_outlay,
             )
     else:  # sell
         existing = new_positions.get(key)
@@ -531,10 +621,15 @@ def _apply_fill(
             )
         proceeds = fill.fill_price_cents * fill.filled_contracts - fee_cents
         cash += proceeds
+        # Single integer floor at close — no accumulated bias.
+        portion_of_basis_closed = (
+            existing.cost_basis_cents * fill.filled_contracts
+        ) // existing.contracts
         position_realized = (
-            (fill.fill_price_cents - existing.avg_entry_price_cents)
-            * fill.filled_contracts
-        ) - fee_cents
+            fill.fill_price_cents * fill.filled_contracts
+            - portion_of_basis_closed
+            - fee_cents
+        )
         realized += position_realized
         remaining_contracts = existing.contracts - fill.filled_contracts
         if remaining_contracts == 0:
@@ -544,7 +639,8 @@ def _apply_fill(
                 ticker=existing.ticker,
                 side=existing.side,
                 contracts=remaining_contracts,
-                avg_entry_price_cents=existing.avg_entry_price_cents,
+                cost_basis_cents=existing.cost_basis_cents
+                - portion_of_basis_closed,
             )
 
     return PortfolioState(

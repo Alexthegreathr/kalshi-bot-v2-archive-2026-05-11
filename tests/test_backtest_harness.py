@@ -161,12 +161,14 @@ def _config(
     cadence_seconds: int = 60,
     bankroll_cents: int = 10000,
     max_pos_pct: float = 0.10,
+    max_total_pct: float = 0.30,
 ) -> BacktestConfig:
     return BacktestConfig(
         cadence_seconds=cadence_seconds,
         fill_model="pessimistic",
         bankroll_cents=bankroll_cents,
         max_position_pct_bankroll=max_pos_pct,
+        max_total_exposure_pct=max_total_pct,
         live_threshold=ThresholdSet(2.0, 5.0, 5, 95),
         shadow_threshold=ThresholdSet(1.2, 2.0, 3, 97),
     )
@@ -397,7 +399,7 @@ def test_live_buy_fills_against_crossing_trade(tmp_path: Path) -> None:
         ("KXHIGHNY-26APR27-T1", "yes")
     ]
     assert pos.contracts == 5
-    assert pos.avg_entry_price_cents == 40
+    assert pos.cost_basis_cents == 200  # 5 contracts @ 40¢
     # Fee at 40¢/5 contracts: 0.07*40*60/100 = 1.68 → 2¢/contract → 10¢ total.
     # Cash = 10000 - (40*5 + 10) = 10000 - 210 = 9790.
     assert result.final_portfolio.cash_cents == 9790
@@ -479,6 +481,322 @@ def test_settlement_applied_to_held_yes_position_pays_no_resolution_zeros_out(
     # Cash: 10000 - 210 + 0 = 9790. Realized: -200.
     assert result.final_portfolio.cash_cents == 9790
     assert result.final_portfolio.realized_pnl_cents == -200
+
+
+# ===== cost-basis bias regression =====
+
+
+class _ExtendThenCloseStrategy:
+    """Two buys at different prices, then a sell to exhaust the position.
+
+    Used by the bias regression test below: buy 3@47, buy 5@49, sell 8@100.
+    """
+
+    def __init__(self, ticker: str) -> None:
+        self._ticker = ticker
+        self._step = 0
+
+    def name(self) -> str:
+        return "extend-then-close"
+
+    def on_tick(self, ctx: TickContext) -> list[TradeIntent]:
+        self._step += 1
+        if self._step == 1:
+            return [
+                TradeIntent(
+                    ticker=self._ticker, side="yes", direction="buy",
+                    size_contracts=3, limit_price_cents=47,
+                    model_probability=0.99, reason="leg 1",
+                ),
+            ]
+        if self._step == 2:
+            return [
+                TradeIntent(
+                    ticker=self._ticker, side="yes", direction="buy",
+                    size_contracts=5, limit_price_cents=49,
+                    model_probability=0.99, reason="leg 2",
+                ),
+            ]
+        if self._step == 3:
+            return [
+                TradeIntent(
+                    ticker=self._ticker, side="yes", direction="sell",
+                    size_contracts=8, limit_price_cents=99,
+                    model_probability=0.99, reason="close all",
+                ),
+            ]
+        return []
+
+
+def test_cost_basis_avoids_avg_floor_bias_on_close(tmp_path: Path) -> None:
+    """Regression: buy 3@47 + buy 5@49 = 8 contracts, exact cost basis 386¢.
+    Close all at 99¢ → proceeds = 792¢, realized = 792 − 386 − fees = 406 − fees.
+
+    Old (avg-floor) behavior would have stored avg = 386 // 8 = 48¢, then
+    computed realized = (99 − 48) × 8 − fees = 408 − fees, OVERSTATING
+    realized P&L by 2¢.
+
+    The new design tracks cost_basis_cents exactly and floors only once
+    at close, so the result is the unbiased 406 − fees.
+    """
+    # 1-second cadence with 100% fillable trades inside each tick window.
+    strat = _ExtendThenCloseStrategy(ticker="KXHIGHNY-26APR27-T1")
+    inputs = _build_inputs(
+        tmp_path,
+        strategy=strat,
+        start_ms=1_000_000,
+        end_ms=1_005_000,  # 5 ticks
+        config=_config(cadence_seconds=1, bankroll_cents=100_000,
+                       max_pos_pct=0.5,
+                       max_total_pct=1.0),  # roomy caps so 5×49 is allowed
+    )
+    # Tick 1 window (1_000_000, 1_001_000]: trade at 46 fills our 47-buy.
+    _insert_trade_event(
+        inputs.events_db, ticker="KXHIGHNY-26APR27-T1",
+        yes_price="0.46", count="100.00", received_at=1_000_500,
+    )
+    # Tick 2 window (1_001_000, 1_002_000]: trade at 48 fills our 49-buy.
+    _insert_trade_event(
+        inputs.events_db, ticker="KXHIGHNY-26APR27-T1",
+        yes_price="0.48", count="100.00", received_at=1_001_500,
+    )
+    # Tick 3 window (1_002_000, 1_003_000]: trade at 99 crosses our 99-sell.
+    _insert_trade_event(
+        inputs.events_db, ticker="KXHIGHNY-26APR27-T1",
+        yes_price="0.99", count="100.00", received_at=1_002_500,
+    )
+
+    result = run(inputs)
+
+    # Three intents, three fills.
+    assert len(result.intents) == 3
+    assert len(result.fills) == 3
+
+    # Position fully closed by the sell.
+    assert result.final_portfolio.positions == {}
+
+    # Compute fees (KXHIGHNY quadratic fee_type, multiplier=1.0):
+    #   fee per contract @ 47 = round_half_up(0.07*47*53/100) = round(1.7437) = 2¢
+    #     → 3 contracts × 2¢ = 6¢
+    #   fee per contract @ 49 = round_half_up(0.07*49*51/100) = round(1.7493) = 2¢
+    #     → 5 contracts × 2¢ = 10¢
+    #   fee per contract @ 99 = round_half_up(0.07*99*1/100) = round(0.0693) = 0¢
+    #     → 8 contracts × 0¢ = 0¢
+    fee_buy_1 = result.fills[0].fee_cents
+    fee_buy_2 = result.fills[1].fee_cents
+    fee_sell = result.fills[2].fee_cents
+    assert fee_buy_1 == 6
+    assert fee_buy_2 == 10
+    assert fee_sell == 0
+
+    # Realized P&L = sell proceeds − cost basis closed − sell fee.
+    # cost_basis = 3*47 + 5*49 = 386¢ for all 8 contracts.
+    # proceeds = 8 * 99 = 792¢.
+    # realized = 792 − 386 − 0 = 406¢.
+    # The OLD avg-floor code would have produced 408¢ here; that 2¢
+    # delta is exactly the residue this refactor eliminates.
+    assert result.final_portfolio.realized_pnl_cents == 406, (
+        "If this is 408 the avg-floor bias is back. "
+        "Cost basis must flow through Position.cost_basis_cents directly."
+    )
+
+
+# ===== aggregate exposure (correlation-aware) =====
+
+
+class _MultiBuyStrategy:
+    """Place several BUY YES intents on tick 1 only, on the same ticker
+    or across correlated tickers. Used to test aggregate-exposure
+    cap enforcement.
+    """
+
+    def __init__(self, intents: list[TradeIntent]) -> None:
+        self._intents = intents
+        self._fired = False
+
+    def name(self) -> str:
+        return "multi-buy"
+
+    def on_tick(self, ctx: TickContext) -> list[TradeIntent]:
+        if self._fired:
+            return []
+        self._fired = True
+        return list(self._intents)
+
+
+def _buy(ticker: str, *, price: int, size: int) -> TradeIntent:
+    return TradeIntent(
+        ticker=ticker, side="yes", direction="buy",
+        size_contracts=size, limit_price_cents=price,
+        model_probability=0.95, reason="agg test",
+    )
+
+
+def test_aggregate_cap_rejects_intent_in_same_correlation_group(
+    tmp_path: Path,
+) -> None:
+    """Two correlated tickers (same KXHIGHNY-26APR27 event), each
+    well within per-position cap, but the second pushes group
+    exposure past the aggregate cap."""
+    # bankroll=10000 cents → per-position cap (10%) = 1000 cents,
+    # aggregate cap (20%) = 2000 cents. Two 1000-cent buys in the
+    # same group: first passes, second pushes total to 2000+1000=3000
+    # which exceeds 2000. Wait — first is 1000, second is 1000 →
+    # total 2000 = cap (allowed). So third 1000 would exceed. Use 3
+    # intents.
+    strat = _MultiBuyStrategy([
+        _buy("KXHIGHNY-26APR27-T1", price=50, size=20),  # cost 1000
+        _buy("KXHIGHNY-26APR27-T2", price=50, size=20),  # cost 1000 → total 2000
+        _buy("KXHIGHNY-26APR27-T3", price=50, size=20),  # cost 1000 → total 3000 (over)
+    ])
+    inputs = _build_inputs(
+        tmp_path, strategy=strat,
+        config=_config(cadence_seconds=1,
+                       max_pos_pct=0.10, max_total_pct=0.20),
+    )
+    inputs = HarnessInputs(
+        strategy=inputs.strategy,
+        config=inputs.config,
+        watchlist=(
+            "KXHIGHNY-26APR27-T1",
+            "KXHIGHNY-26APR27-T2",
+            "KXHIGHNY-26APR27-T3",
+        ),
+        start_ms=inputs.start_ms,
+        end_ms=inputs.end_ms,
+        events_db=inputs.events_db,
+        forecasts_db=inputs.forecasts_db,
+        settlements_db=inputs.settlements_db,
+        series_fees_db=inputs.series_fees_db,
+    )
+    # Seed settlements for all 3 watchlist tickers (well after backtest end).
+    for t in inputs.watchlist:
+        _seed_settlement(
+            inputs.settlements_db, ticker=t, result="no",
+            settled_at_ms=inputs.end_ms + 1,
+        )
+    result = run(inputs)
+    # 3 intents, last one rejected.
+    assert len(result.intents) == 3
+    assert result.intents[0].rejection_reason is None
+    assert result.intents[1].rejection_reason is None
+    assert result.intents[2].rejection_reason is not None
+    assert "aggregate_exposure" in result.intents[2].rejection_reason
+
+
+def test_aggregate_cap_does_not_combine_across_correlation_groups(
+    tmp_path: Path,
+) -> None:
+    """Two buys at the per-position cap on tickers with DIFFERENT
+    settlement dates (different correlation groups) — both pass
+    even though their sum would exceed the aggregate cap if naively
+    aggregated across groups."""
+    # bankroll=10000, per-position cap=1000, aggregate cap=2000.
+    # A 1000 buy on KXHIGHNY-26APR27-T1 and a 1000 buy on
+    # KXHIGHNY-26APR28-T1 are in different groups; aggregate is
+    # checked per group, so each is fine.
+    strat = _MultiBuyStrategy([
+        _buy("KXHIGHNY-26APR27-T1", price=50, size=20),
+        _buy("KXHIGHNY-26APR28-T1", price=50, size=20),
+    ])
+    inputs = _build_inputs(
+        tmp_path, strategy=strat,
+        config=_config(cadence_seconds=1,
+                       max_pos_pct=0.10, max_total_pct=0.20),
+    )
+    inputs = HarnessInputs(
+        strategy=inputs.strategy,
+        config=inputs.config,
+        watchlist=(
+            "KXHIGHNY-26APR27-T1",
+            "KXHIGHNY-26APR28-T1",
+        ),
+        start_ms=inputs.start_ms,
+        end_ms=inputs.end_ms,
+        events_db=inputs.events_db,
+        forecasts_db=inputs.forecasts_db,
+        settlements_db=inputs.settlements_db,
+        series_fees_db=inputs.series_fees_db,
+    )
+    for t in inputs.watchlist:
+        _seed_settlement(
+            inputs.settlements_db, ticker=t, result="no",
+            settled_at_ms=inputs.end_ms + 1,
+        )
+    result = run(inputs)
+    # Both intents pass — no aggregate rejection.
+    assert all(rec.rejection_reason is None for rec in result.intents)
+
+
+def test_per_position_cap_uses_static_bankroll_after_settlements(
+    tmp_path: Path,
+) -> None:
+    """The per-position cap is computed once at run start from
+    bankroll_cents and does NOT float with realized P&L."""
+
+    # Two-tick strategy: buy + close + buy again on a SECOND ticker
+    # so we exercise the cap independently of position state.
+    class _BuyAfterSettle:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def name(self) -> str:
+            return "buy-after-settle"
+
+        def on_tick(self, ctx: TickContext) -> list[TradeIntent]:
+            self._step += 1
+            if self._step == 1:
+                # Modest buy: 5 contracts × 50¢ = 250¢, well under cap (1000¢).
+                return [_buy("KXHIGHNY-26APR27-T1", price=50, size=5)]
+            if self._step == 6:  # after settlement at tick 5
+                # Realized P&L = +250 (5*100 - 250). New bankroll if it
+                # floated would be 10250 → cap 1025. We try a 1010-cent
+                # buy: should be REJECTED under the static-cap rule
+                # (cap stays at int(10000*0.10) = 1000).
+                return [_buy("KXHIGHNY-26APR28-T1", price=50, size=21)]
+            return []
+
+    strat = _BuyAfterSettle()
+    inputs = _build_inputs(
+        tmp_path, strategy=strat,
+        start_ms=1_000_000, end_ms=1_010_000,
+        config=_config(cadence_seconds=1, bankroll_cents=10000,
+                       max_pos_pct=0.10, max_total_pct=0.30),
+    )
+    inputs = HarnessInputs(
+        strategy=inputs.strategy,
+        config=inputs.config,
+        watchlist=("KXHIGHNY-26APR27-T1", "KXHIGHNY-26APR28-T1"),
+        start_ms=inputs.start_ms,
+        end_ms=inputs.end_ms,
+        events_db=inputs.events_db,
+        forecasts_db=inputs.forecasts_db,
+        settlements_db=inputs.settlements_db,
+        series_fees_db=inputs.series_fees_db,
+    )
+    # Tick 1 trade fills the buy at 50¢.
+    _insert_trade_event(
+        inputs.events_db, ticker="KXHIGHNY-26APR27-T1",
+        yes_price="0.49", count="100.00", received_at=1_000_500,
+    )
+    # Settlement of T1 at tick 5 pays YES → +250 realized.
+    _seed_settlement(
+        inputs.settlements_db, ticker="KXHIGHNY-26APR27-T1",
+        result="yes", settled_at_ms=1_005_000,
+    )
+    _seed_settlement(
+        inputs.settlements_db, ticker="KXHIGHNY-26APR28-T1",
+        result="no", settled_at_ms=1_020_000,  # after backtest end
+    )
+
+    result = run(inputs)
+    # First buy filled; second buy on T2 should be rejected by static cap.
+    assert len(result.intents) == 2
+    second = result.intents[1]
+    assert second.rejection_reason is not None
+    assert "position_cap_exceeded" in second.rejection_reason
+    # Bankroll on the result still reflects the static start value.
+    assert result.final_portfolio.bankroll_cents == 10000
 
 
 # ===== input validation =====

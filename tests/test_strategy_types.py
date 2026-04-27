@@ -237,14 +237,15 @@ def test_position_constructs_yes_side() -> None:
         ticker="KXHIGHNY-26APR27-B66.5",
         side="yes",
         contracts=10,
-        avg_entry_price_cents=42,
+        cost_basis_cents=420,  # 10 contracts @ 42¢ avg
     )
     assert p.contracts == 10
+    assert p.implied_avg_entry_price_cents == 42
 
 
 def test_position_rejects_zero_contracts() -> None:
     with pytest.raises(ValueError, match="contracts"):
-        Position(ticker="X", side="yes", contracts=0, avg_entry_price_cents=50)
+        Position(ticker="X", side="yes", contracts=0, cost_basis_cents=50)
 
 
 def test_position_rejects_invalid_side() -> None:
@@ -253,13 +254,31 @@ def test_position_rejects_invalid_side() -> None:
             ticker="X",
             side="long",  # type: ignore[arg-type]
             contracts=1,
-            avg_entry_price_cents=50,
+            cost_basis_cents=50,
         )
 
 
-def test_position_rejects_price_out_of_range() -> None:
-    with pytest.raises(ValueError, match="avg_entry_price_cents"):
-        Position(ticker="X", side="yes", contracts=1, avg_entry_price_cents=0)
+def test_position_rejects_cost_basis_below_one_cent_per_contract() -> None:
+    """Each contract on Kalshi costs at least 1¢. cost_basis_cents must
+    be >= contracts."""
+    with pytest.raises(ValueError, match="cost_basis_cents"):
+        Position(ticker="X", side="yes", contracts=10, cost_basis_cents=5)
+
+
+def test_position_rejects_cost_basis_implying_price_above_99() -> None:
+    """Each contract costs at most 99¢. cost_basis_cents must be
+    <= 99 * contracts."""
+    with pytest.raises(ValueError, match="avg > 99"):
+        Position(ticker="X", side="yes", contracts=1, cost_basis_cents=100)
+
+
+def test_position_implied_avg_floors_division() -> None:
+    """The reporting helper floors — proves that the harness must use
+    cost_basis_cents directly for math, not this property."""
+    # Buy 3 @ 47, buy 5 @ 49 → cost_basis = 386, avg = 386 // 8 = 48.
+    p = Position(ticker="X", side="yes", contracts=8, cost_basis_cents=386)
+    assert p.implied_avg_entry_price_cents == 48
+    # The actual unbiased basis is 386, not 48 * 8 = 384.
 
 
 # ===== PortfolioState =====

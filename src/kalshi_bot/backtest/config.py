@@ -74,12 +74,19 @@ class ThresholdSet:
 
 @dataclass(frozen=True)
 class BacktestConfig:
-    """Top-level backtest configuration loaded from YAML."""
+    """Top-level backtest configuration loaded from YAML.
+
+    Both ``max_position_pct_bankroll`` and ``max_total_exposure_pct``
+    use a FIXED denominator: ``bankroll_cents`` at run start. Neither
+    floats with realized P&L. See PHASE_3A_BRIEF.md for the
+    Phase-1-derived rationale.
+    """
 
     cadence_seconds: int
     fill_model: FillModel
     bankroll_cents: int
     max_position_pct_bankroll: float
+    max_total_exposure_pct: float
     live_threshold: ThresholdSet
     shadow_threshold: ThresholdSet
 
@@ -101,6 +108,18 @@ class BacktestConfig:
             raise BacktestConfigError(
                 f"max_position_pct_bankroll must be in (0.0, 1.0], got "
                 f"{self.max_position_pct_bankroll}"
+            )
+        if not (0.0 < self.max_total_exposure_pct <= 1.0):
+            raise BacktestConfigError(
+                f"max_total_exposure_pct must be in (0.0, 1.0], got "
+                f"{self.max_total_exposure_pct}"
+            )
+        if self.max_total_exposure_pct < self.max_position_pct_bankroll:
+            raise BacktestConfigError(
+                "max_total_exposure_pct must be >= "
+                "max_position_pct_bankroll (otherwise the per-position "
+                "cap would never be the binding constraint, and the "
+                "config is incoherent)"
             )
         # Shadow must be no stricter than live on every dimension.
         if (
@@ -145,6 +164,7 @@ _REQUIRED_TOP_LEVEL_KEYS: Final[tuple[str, ...]] = (
     "fill_model",
     "bankroll_cents",
     "max_position_pct_bankroll",
+    "max_total_exposure_pct",
     "live_threshold",
     "shadow_threshold",
 )
@@ -179,6 +199,7 @@ def load_backtest_config(path: Path) -> BacktestConfig:
         fill_model=_str(raw, "fill_model"),  # type: ignore[arg-type]
         bankroll_cents=_int(raw, "bankroll_cents"),
         max_position_pct_bankroll=_float(raw, "max_position_pct_bankroll"),
+        max_total_exposure_pct=_float(raw, "max_total_exposure_pct"),
         live_threshold=live,
         shadow_threshold=shadow,
     )

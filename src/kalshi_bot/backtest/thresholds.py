@@ -1,7 +1,7 @@
-"""Live/shadow/rejected classification of TradeIntents.
+"""Live/shadow/rejected classification of BUY intents.
 
-The harness applies BOTH threshold sets to every intent the strategy
-returns and tags it with one of three categories:
+The harness applies BOTH threshold sets to every BUY intent the
+strategy returns and tags it with one of three categories:
 
   - ``"live"``         passes ``live_threshold``        — real-money P&L
   - ``"shadow_only"``  passes ``shadow_threshold`` only — shadow P&L
@@ -11,6 +11,23 @@ Strategies do NOT see thresholds. The strategy returns its full set of
 intents and the harness applies this classifier. Coherence between the
 two threshold sets (shadow ≤ live on every dimension) is enforced at
 config load, so any "live" intent automatically also passes shadow.
+
+## Why sells bypass threshold classification
+
+Thresholds are a safety net for **new exposure**, which is what buys
+represent. Sells are **position management** — the strategy is
+responsible for deciding whether selling is a good idea given its
+view of the contract. The harness validates only structural
+correctness on sells (matching position must exist, fill quantity
+cannot exceed position size, limit price must be in [1, 99]) and
+does NOT apply edge-vs-fee threshold logic to closes.
+
+A sell intent on a position the strategy doesn't hold is rejected by
+the harness's intent router — never reaching ``classify_intent`` — and
+recorded with ``rejection_reason="no_position_to_close"`` (per Q7 in
+PHASE_3A_BRIEF.md). Calling ``classify_intent`` directly with a sell
+raises ``ValueError`` to make the routing contract loud: see the
+guard at the top of ``classify_intent``.
 
 ## Edge computation
 

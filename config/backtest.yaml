@@ -28,7 +28,25 @@ bankroll_cents: 12500
 # fraction of bankroll, recording the rejection. Phase 5 enforces the
 # same cap live, so the backtest must reflect what would actually have
 # been placed.
+#
+# This denominator is FIXED at run start — it does NOT float with
+# realized P&L. The Phase 1 design says bankroll is manual-only;
+# applying it as a static fraction here matches that discipline.
 max_position_pct_bankroll: 0.10
+
+# Aggregate exposure cap, as a fraction of bankroll. Applied per
+# correlation group: tickers that share a settlement underlying (same
+# series + same settlement date) sum their open cost basis into a
+# single bucket of risk. A new buy intent is rejected if it would
+# push its group's exposure past `max_total_exposure_pct * bankroll`.
+#
+# Same fixed-bankroll-denominator rule as the per-position cap above:
+# the cap is computed once at run start.
+#
+# Correlation grouping uses the leading two dash-separated components
+# of the ticker (e.g., 'KXHIGHNY-26APR27' for any strike on that day).
+# This matches Kalshi's event_ticker concept.
+max_total_exposure_pct: 0.20
 
 # Threshold sets — strategies do NOT see these. The harness classifies
 # each TradeIntent at evaluation time:
