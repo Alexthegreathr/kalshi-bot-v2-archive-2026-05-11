@@ -1,0 +1,309 @@
+"""Tests for kalshi_bot.backtest.fills.simulate_fill.
+
+Coverage matrix: every (side, direction) combination's crossing
+condition + every "edge of window" boundary + quantity floor on
+fractional-contract trades.
+
+The brief's required test "fill simulator: a known sequence of trade
+events produces the expected fills given known intents" is satisfied
+here for the unit cases. End-to-end fills against the live event
+stream get exercised by the strategy E2E tests in step 12/13.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+
+from kalshi_bot.backtest.fills import FillResult, simulate_fill
+from kalshi_bot.backtest.replay import TradeEvent
+from kalshi_bot.strategy import TradeIntent
+
+
+# ===== fixtures =====
+
+
+def _intent(
+    *,
+    side: str = "yes",
+    direction: str = "buy",
+    price: int = 40,
+    size: int = 10,
+    ticker: str = "T",
+) -> TradeIntent:
+    return TradeIntent(
+        ticker=ticker,
+        side=side,  # type: ignore[arg-type]
+        direction=direction,  # type: ignore[arg-type]
+        size_contracts=size,
+        limit_price_cents=price,
+        model_probability=0.5,
+        reason="test",
+    )
+
+
+def _trade(
+    *,
+    price: int,
+    contracts: str = "100.00",
+    received_at: int,
+    event_id: int = 1,
+    ticker: str = "T",
+    taker_side: str = "yes",
+) -> TradeEvent:
+    return TradeEvent(
+        received_at_ms=received_at,
+        event_id=event_id,
+        ticker=ticker,
+        yes_price_cents=price,
+        contracts_fp=Decimal(contracts),
+        taker_side=taker_side,
+    )
+
+
+# ===== BUY YES =====
+
+
+def test_buy_yes_fills_when_trade_at_or_below_limit() -> None:
+    """BUY YES at 40 fills if a trade prints yes_price ≤ 40."""
+    intent = _intent(side="yes", direction="buy", price=40)
+    trades = [_trade(price=39, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.did_fill
+    assert r.filled_contracts == 10
+    assert r.fill_price_cents == 40  # limit, not 39 (no improvement)
+
+
+def test_buy_yes_does_not_fill_when_trade_above_limit() -> None:
+    intent = _intent(side="yes", direction="buy", price=40)
+    trades = [_trade(price=41, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert not r.did_fill
+    assert r.filled_contracts == 0
+
+
+# ===== SELL YES =====
+
+
+def test_sell_yes_fills_when_trade_at_or_above_limit() -> None:
+    intent = _intent(side="yes", direction="sell", price=42)
+    trades = [_trade(price=43, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.did_fill
+    assert r.fill_price_cents == 42  # limit, not 43
+
+
+def test_sell_yes_does_not_fill_when_trade_below_limit() -> None:
+    intent = _intent(side="yes", direction="sell", price=42)
+    trades = [_trade(price=41, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert not r.did_fill
+
+
+# ===== BUY NO =====
+
+
+def test_buy_no_fills_when_trade_yes_at_or_above_complement() -> None:
+    """BUY NO at 60 ≡ sell YES at 40 → fills if trade has yes_price ≥ 40."""
+    intent = _intent(side="no", direction="buy", price=60)
+    trades = [_trade(price=42, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.did_fill
+    assert r.fill_price_cents == 60  # NO limit, not the YES trade price
+
+
+def test_buy_no_does_not_fill_when_trade_yes_below_complement() -> None:
+    """BUY NO at 60 ≡ sell YES at 40 → does NOT fill at yes_price=39."""
+    intent = _intent(side="no", direction="buy", price=60)
+    trades = [_trade(price=39, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert not r.did_fill
+
+
+# ===== SELL NO =====
+
+
+def test_sell_no_fills_when_trade_yes_at_or_below_complement() -> None:
+    """SELL NO at 50 ≡ buy YES at 50 → fills if trade has yes_price ≤ 50."""
+    intent = _intent(side="no", direction="sell", price=50)
+    trades = [_trade(price=49, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.did_fill
+
+
+def test_sell_no_does_not_fill_when_trade_yes_above_complement() -> None:
+    intent = _intent(side="no", direction="sell", price=50)
+    trades = [_trade(price=51, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert not r.did_fill
+
+
+# ===== window boundaries =====
+
+
+def test_trade_at_exactly_intent_time_does_not_fill() -> None:
+    """Window is (intent_time_ms, next_tick_ms]. Trade exactly at
+    intent_time_ms happened BEFORE the intent was generated by replay
+    ordering — must not match."""
+    intent = _intent(side="yes", direction="buy", price=40)
+    trades = [_trade(price=39, received_at=1000)]  # equals intent_time_ms
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert not r.did_fill
+
+
+def test_trade_at_exactly_next_tick_fills() -> None:
+    """Window closes ON the next tick — trades exactly at next_tick_ms
+    are inclusive."""
+    intent = _intent(side="yes", direction="buy", price=40)
+    trades = [_trade(price=39, received_at=2000)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.did_fill
+
+
+def test_trade_after_next_tick_does_not_fill() -> None:
+    intent = _intent(side="yes", direction="buy", price=40)
+    trades = [_trade(price=39, received_at=2001)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert not r.did_fill
+
+
+# ===== ticker filter =====
+
+
+def test_trade_on_different_ticker_does_not_fill() -> None:
+    intent = _intent(side="yes", direction="buy", price=40, ticker="A")
+    trades = [_trade(price=39, received_at=1500, ticker="B")]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert not r.did_fill
+
+
+# ===== quantity =====
+
+
+def test_fill_quantity_is_min_of_intent_and_trade() -> None:
+    """Trade has 3 contracts, intent wants 10 → fill = 3, remainder dropped."""
+    intent = _intent(side="yes", direction="buy", price=40, size=10)
+    trades = [_trade(price=39, contracts="3.00", received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.filled_contracts == 3
+
+
+def test_fill_quantity_floors_fractional_contracts() -> None:
+    """Trade has 2.7 contracts → only 2 whole contracts are fillable."""
+    intent = _intent(side="yes", direction="buy", price=40, size=10)
+    trades = [_trade(price=39, contracts="2.70", received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.filled_contracts == 2
+
+
+def test_fractional_only_trade_below_one_skips_to_next_crossing() -> None:
+    """A 0.5-contract trade can't fill any whole-contract intent —
+    walk past it to find the next crossing (or no fill)."""
+    intent = _intent(side="yes", direction="buy", price=40, size=10)
+    trades = [
+        _trade(price=39, contracts="0.50", received_at=1500, event_id=1),
+        _trade(price=39, contracts="5.00", received_at=1700, event_id=2),
+    ]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.did_fill
+    assert r.filled_contracts == 5
+    assert r.fill_event_id == 2
+
+
+def test_fill_takes_first_crossing_in_order() -> None:
+    """Two crossings — the first chronologically wins."""
+    intent = _intent(side="yes", direction="buy", price=40, size=10)
+    trades = [
+        _trade(price=39, contracts="100", received_at=1500, event_id=1),
+        _trade(price=38, contracts="100", received_at=1600, event_id=2),
+    ]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.fill_event_id == 1
+
+
+def test_fill_ties_break_by_event_id() -> None:
+    """Two trades with the same received_at_ms — order by event_id."""
+    intent = _intent(side="yes", direction="buy", price=40, size=10)
+    trades = [
+        _trade(price=39, contracts="100", received_at=1500, event_id=2),
+        _trade(price=39, contracts="100", received_at=1500, event_id=1),
+    ]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.fill_event_id == 1  # lower id first
+
+
+# ===== empty inputs =====
+
+
+def test_no_trades_in_window_no_fill() -> None:
+    intent = _intent(side="yes", direction="buy", price=40)
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=[]
+    )
+    assert not r.did_fill
+    assert r.filled_contracts == 0
+
+
+# ===== always-maker stamp =====
+
+
+def test_pessimistic_fills_are_always_marked_maker() -> None:
+    """Phase 3a fill model treats every fill as a maker — see
+    fees.py docstring on why this matters for the maker discount path
+    on series with fee_type='quadratic_with_maker_fees'."""
+    intent = _intent(side="yes", direction="buy", price=40)
+    trades = [_trade(price=39, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    assert r.is_maker is True
+
+
+# ===== FillResult is frozen =====
+
+
+def test_fill_result_is_frozen() -> None:
+    import dataclasses
+
+    intent = _intent(side="yes", direction="buy", price=40)
+    trades = [_trade(price=39, received_at=1500)]
+    r = simulate_fill(
+        intent, intent_time_ms=1000, next_tick_ms=2000, trade_events=trades
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        r.filled_contracts = 0  # type: ignore[misc]
