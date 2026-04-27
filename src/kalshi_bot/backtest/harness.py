@@ -67,6 +67,21 @@ stable order.
     sequence).
   - Make decisions about maker/taker: only ``fees.py`` does, and only
     for series that distinguish them. KXHIGHNY doesn't.
+
+## Settlement emission contract (relevant for step-13 e2e tests)
+
+``_drain_settlements_due`` emits one ``SettlementRecord`` per
+``(ticker, side)`` pair held at the moment of settlement. Strategies
+like NullStrategy that never open positions produce zero settlement
+records even when watchlist tickers settle inside the window — that's
+correct (the harness only logs settlements that affected our
+portfolio).
+
+Strategies like MidPriceStrategy that DO hold positions across
+settlement should produce a non-empty ``settlements`` list with one
+entry per held-at-settlement ticker-side. The step-13 e2e test
+verifies this explicitly as a regression check on the
+``_drain_settlements_due`` timing logic.
 """
 
 from __future__ import annotations

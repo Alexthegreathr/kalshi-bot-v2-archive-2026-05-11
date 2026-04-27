@@ -7,6 +7,48 @@ have to reverse-engineer the rationale.
 
 ## Open items
 
+### 2026-04-27 — correlation_group convention may not generalize beyond KXHIGHNY
+
+**Opened:** 2026-04-27
+**Review by:** 2026-10-27 (6 months) OR first time we add a non-KXHIGHNY series, whichever comes first
+**Component:** `src/kalshi_bot/backtest/harness.py` (`correlation_group`)
+
+The aggregate-exposure cap groups tickers by their Kalshi
+event_ticker (same series + same settlement underlying). Today
+``correlation_group(ticker)`` extracts this by taking the leading
+two dash-separated components, e.g.:
+
+  ``KXHIGHNY-26APR27-B66.5`` → ``KXHIGHNY-26APR27``
+
+This convention works for KXHIGHNY-style daily-settlement series.
+**It may not generalize when we add a second series.** Kalshi ticker
+formats vary across series — some have multi-component event_tickers
+(e.g., a hypothetical ``KXBTC-15M-2026MAR15-T100K`` where the event
+spans three components, not two), and others have entirely different
+structures.
+
+**Action when triggered:**
+
+1. Pull a sample ticker from the new series and decode its
+   event_ticker structure. Cross-check via the Kalshi API
+   ``GET /events/{event_ticker}`` to confirm the boundary.
+2. Verify that ``correlation_group(ticker)`` produces the right
+   grouping — it should map every ticker on the same settlement
+   underlying to the same group key.
+3. If it doesn't, refactor: dispatch on series prefix to a
+   per-series correlation function. Add a registry pattern with the
+   new series's correlation rule.
+4. Update tests in ``test_backtest_harness.py`` to cover the new
+   series's grouping behaviour.
+5. Document the new convention in this entry and resolve.
+
+The risk if this is missed: a strategy concentrating exposure on
+one event of the new series would slip past the aggregate cap by
+appearing in multiple "correlation groups" that should actually be
+one.
+
+---
+
 ### 2026-04-27 — Fee model is conservative approximation, not Kalshi's actual mechanic
 
 **Opened:** 2026-04-27

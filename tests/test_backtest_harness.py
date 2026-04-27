@@ -684,6 +684,67 @@ def test_aggregate_cap_rejects_intent_in_same_correlation_group(
     assert "aggregate_exposure" in result.intents[2].rejection_reason
 
 
+def test_aggregate_cap_counts_queued_buys_within_same_tick(
+    tmp_path: Path,
+) -> None:
+    """A buy whose individual cost would pass aggregate cap on its own
+    must STILL be rejected if previously-queued buys in the same
+    correlation group within the same tick push the running total
+    over the cap.
+
+    Cap math: bankroll=10000, max_pos_pct=0.15 (cap=1500),
+    max_total_pct=0.20 (aggregate cap=2000).
+      - Intent 1: 1500¢ → existing=0, queued=0, this=1500 → 1500 ≤ 2000 ✓
+      - Intent 2:  800¢ → without queued accounting, existing=0+800=800
+                          ≤ 2000 → would BUG-pass.
+                          With queued accounting,
+                          existing=0+queued=1500+this=800 = 2300 > 2000
+                          → correctly rejected.
+
+    If this test fails, the harness is checking aggregate exposure
+    only against already-applied positions, not against the buys
+    queued earlier in the same tick — a strategy could sneak past
+    the cap by emitting multiple intents per on_tick.
+    """
+    strat = _MultiBuyStrategy([
+        _buy("KXHIGHNY-26APR27-T1", price=50, size=30),  # 1500¢
+        _buy("KXHIGHNY-26APR27-T2", price=50, size=16),  # 800¢
+    ])
+    inputs = _build_inputs(
+        tmp_path, strategy=strat,
+        config=_config(cadence_seconds=1,
+                       max_pos_pct=0.15, max_total_pct=0.20),
+    )
+    inputs = HarnessInputs(
+        strategy=inputs.strategy,
+        config=inputs.config,
+        watchlist=("KXHIGHNY-26APR27-T1", "KXHIGHNY-26APR27-T2"),
+        start_ms=inputs.start_ms,
+        end_ms=inputs.end_ms,
+        events_db=inputs.events_db,
+        forecasts_db=inputs.forecasts_db,
+        settlements_db=inputs.settlements_db,
+        series_fees_db=inputs.series_fees_db,
+    )
+    for t in inputs.watchlist:
+        _seed_settlement(
+            inputs.settlements_db, ticker=t, result="no",
+            settled_at_ms=inputs.end_ms + 1,
+        )
+    result = run(inputs)
+    # First buy passes; second buy rejected by aggregate cap.
+    assert len(result.intents) == 2
+    assert result.intents[0].rejection_reason is None
+    assert result.intents[1].rejection_reason is not None, (
+        "second buy must be rejected — queued exposure from first buy "
+        "should count against aggregate cap"
+    )
+    msg = result.intents[1].rejection_reason
+    assert "aggregate_exposure_cap_exceeded" in msg
+    assert "queued=1500" in msg
+    assert "existing=0" in msg
+
+
 def test_aggregate_cap_does_not_combine_across_correlation_groups(
     tmp_path: Path,
 ) -> None:
