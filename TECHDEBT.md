@@ -7,6 +7,109 @@ have to reverse-engineer the rationale.
 
 ## Open items
 
+### 2026-04-27 — Fee model is conservative approximation, not Kalshi's actual mechanic
+
+**Opened:** 2026-04-27
+**Review by:** 2026-10-27 (6 months) OR after ~50 settled live trades, whichever comes first
+**Component:** `src/kalshi_bot/fees.py`
+
+`fees.py` implements the Phase 3a brief's conservative approximation:
+
+```
+per_contract_fee = round_half_up( base_rate * fee_multiplier * P * (100-P) / 100 ) cents
+total_fee        = per_contract_fee * contracts
+```
+
+Kalshi's actual mechanic, per
+https://docs.kalshi.com/getting_started/fee_rounding, is materially
+different:
+
+1. Trade fee is rounded UP (not half-up) to the nearest $0.0001 (one
+   hundredth of a cent), not to a whole cent per contract.
+2. The user's balance change is floored to the nearest cent.
+3. The sub-penny gap accumulates across all fills of a single order.
+4. When the accumulator exceeds $0.01, a whole-cent rebate is issued
+   and the accumulator drops by $0.01.
+
+Net effect: real Kalshi fees are typically slightly lower per fill than
+the round-half-up approximation, especially on small fills where the
+sub-penny accumulator absorbs the rounding overpayment. Our backtest
+will systematically report fee numbers a bit higher than reality, which
+biases predicted P&L *low* — the safer direction for an unproven
+strategy that we don't want to over-promise on.
+
+**Series-specific note:** KXHIGHNY's live `fee_type` is plain
+`"quadratic"` (not `"quadratic_with_maker_fees"`), confirmed via
+`/series/KXHIGHNY` on 2026-04-27 — `fee_multiplier=1`. KXHIGHNY charges
+the same to makers and takers; no maker discount applies. The
+`fee_for_fill` dispatch in `fees.py` already handles this — the
+`MAKER_DISCOUNT` constant only kicks in for series whose live config
+returns `"quadratic_with_maker_fees"`.
+
+**Empirical verification still owed:** the constant `DEFAULT_BASE_RATE
+= 0.07` is the long-standing public Kalshi rate but not directly
+confirmed against current behavior. Verify by placing one demo (or
+small live) 1-contract fill on a mid-priced KXHIGHNY market and
+comparing the fee Kalshi actually charges to what `fees.py` predicts.
+If they disagree, update `DEFAULT_BASE_RATE` and re-run the fee tests.
+
+**Trigger conditions for upgrading to the real sub-penny mechanic:**
+
+1. ~50+ settled live trades have accumulated AND
+2. Calibration analysis shows systematic fee-side bias (predicted P&L
+   underperforms actual P&L by an amount consistent with our fee
+   overestimate — concretely, mean(predicted_fee - actual_fee) > 0
+   with statistical significance on the live trade set).
+
+**Action when triggered:**
+
+1. Implement the sub-penny rounding + accumulator + rebate mechanic in
+   a parallel function (e.g., `_kalshi_actual_fee_cents`) so backtests
+   can compare both models side-by-side before switchover.
+2. Add tests against captured live fee receipts (collect 10-20 of
+   these from settled trades).
+3. Replace the round-half-up approximation in `_quadratic_fee_cents`
+   only after the parallel run agrees with reality within 1¢ per fill.
+4. Update this TECHDEBT entry to "Resolved" with the date and the
+   commit that landed the change.
+
+---
+
+### 2026-04-27 — MarketState in backtest harness is top-of-book only
+
+**Opened:** 2026-04-27
+**Review by:** 2026-10-27 (6 months) OR when Phase 3d strategy starts
+**Component:** `src/kalshi_bot/backtest/replay.py` (built in step 4)
+
+Phase 3a's `MarketState` exposes only top-of-book (`yes_bid_cents`,
+`yes_ask_cents`, `last_trade_price_cents`) plus last trade time per
+ticker. Full L2 order-book reconstruction from `orderbook_snapshot +
+orderbook_delta` is deferred.
+
+This is sufficient for:
+- the pessimistic fill model (which only needs the trade event stream),
+- `MidPriceStrategy` (needs spread + mid),
+- the ensemble-vs-market strategy in Phase 3d as currently scoped (acts
+  on forecast-vs-implied-probability, not microstructure).
+
+**Trigger condition for upgrading to L2 depth:**
+A Phase 3d-or-later strategy needs to reason about depth (e.g.,
+"there's only 5 contracts at the inner ask, so my 50-contract intent
+will sweep 4 levels"). At that point:
+
+1. Add an L2 reconstruction layer to `replay.py` that consumes
+   `orderbook_snapshot` and `orderbook_delta` events.
+2. Extend `MarketState` with depth fields, keeping the top-of-book
+   fields for backward compatibility.
+3. Update strategies that need depth to read the new fields. Strategies
+   that only need top-of-book continue to work unchanged.
+
+This is a localised refactor of `replay.py` and `MarketState`, not a
+harness-wide redesign — `WsCollector` already captures the full delta
+stream so the historical data is already there.
+
+---
+
 ### 2026-04-27 — Open-Meteo model identifier drift (ecmwf_ifs04 → ecmwf_ifs025)
 
 **Opened:** 2026-04-27
