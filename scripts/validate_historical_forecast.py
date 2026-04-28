@@ -96,6 +96,7 @@ from kalshi_bot.forecast import (  # noqa: E402
     CENTRAL_PARK_LAT,
     CENTRAL_PARK_LON,
     DEFAULT_MODELS,
+    TIMEZONE,
     forecast_db_path,
 )
 
@@ -186,7 +187,11 @@ class HistoricalForecastClient:
                     "end_date": target_date.isoformat(),
                     "hourly": "temperature_2m",
                     "temperature_unit": "fahrenheit",
-                    "timezone": "UTC",
+                    # CRITICAL: must match the live collector's
+                    # timezone (America/New_York) or hour-by-hour
+                    # comparison will be off by 4-5 hours depending
+                    # on EDT/EST. See forecast.py:TIMEZONE.
+                    "timezone": TIMEZONE,
                     "models": model,
                 },
             )

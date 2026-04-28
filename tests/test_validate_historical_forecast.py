@@ -169,7 +169,36 @@ def test_client_passes_correct_params() -> None:
     assert params["end_date"] == "2026-04-25"
     assert params["models"] == "gfs_seamless"
     assert params["temperature_unit"] == "fahrenheit"
-    assert params["timezone"] == "UTC"
+
+
+def test_client_uses_live_collector_timezone() -> None:
+    """REGRESSION: the historical-forecast query MUST use the same
+    timezone as the live collector (America/New_York). Asking for
+    timezone=UTC against live data fetched in NY time produces
+    a 4-5 hour shift that masquerades as forecast skill error.
+
+    This bug manifested in the very first live validation run on
+    2026-04-28 — every pair was tagged 'suspicious' with 8-20°F
+    diffs that turned out to be the EDT offset, not reanalysis."""
+    from kalshi_bot.forecast import TIMEZONE as LIVE_TZ
+
+    resp = mock.MagicMock(spec=httpx.Response)
+    resp.raise_for_status = mock.MagicMock()
+    resp.json.return_value = {
+        "hourly": {
+            "time": [f"2026-04-25T{h:02d}:00" for h in range(24)],
+            "temperature_2m": [50.0] * 24,
+        }
+    }
+    http_client = mock.MagicMock(spec=httpx.Client)
+    http_client.get.return_value = resp
+    client = v.HistoricalForecastClient(
+        client=http_client, rate_limit_sec=0.0,
+    )
+    client.fetch(model="gfs_seamless", target_date=date(2026, 4, 25))
+    params = http_client.get.call_args.kwargs.get("params", {})
+    assert params["timezone"] == LIVE_TZ
+    assert LIVE_TZ == "America/New_York"
 
 
 # ===== _load_live_hourly =====
