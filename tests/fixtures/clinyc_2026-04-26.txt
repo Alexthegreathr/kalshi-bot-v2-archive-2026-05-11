@@ -1,0 +1,84 @@
+
+247
+CDUS41 KOKX 270619
+CLINYC
+
+CLIMATE REPORT
+NATIONAL WEATHER SERVICE NEW YORK, NY
+219 AM EDT MON APR 27 2026
+
+...................................
+
+...THE CENTRAL PARK NY CLIMATE SUMMARY FOR APRIL 26 2026...
+
+CLIMATE NORMAL PERIOD 1991 TO 2020
+CLIMATE RECORD PERIOD 1869 TO 2026
+
+
+WEATHER ITEM   OBSERVED TIME   RECORD YEAR NORMAL DEPARTURE LAST
+                VALUE   (LST)  VALUE       VALUE  FROM      YEAR
+                                                  NORMAL
+...................................................................
+TEMPERATURE (F)
+ YESTERDAY
+  MAXIMUM         57    438 PM  92    2009  66     -9       74
+  MINIMUM         42    649 AM  31    1919  49     -7       53
+  AVERAGE         50                        58     -8       64
+
+PRECIPITATION (IN)
+  YESTERDAY        0.03          1.88 1889   0.15  -0.12     0.82
+  MONTH TO DATE    2.12                      3.53  -1.41     3.25
+  SINCE MAR 1      5.72                      7.82  -2.10     8.77
+  SINCE JAN 1     11.02                     14.65  -3.63    11.98
+
+SNOWFALL (IN)
+  YESTERDAY        0.0           T    1919   0.0    0.0      0.0
+  MONTH TO DATE    0.0                       0.4   -0.4      0.0
+  SINCE MAR 1      T                         5.4   -5.4      0.0
+  SINCE JUL 1     43.4                      29.8   13.6     12.9
+  SNOW DEPTH       0
+
+DEGREE DAYS
+ HEATING
+  YESTERDAY       15                         8      7        1
+  MONTH TO DATE  301                       324    -23      290
+  SINCE MAR 1    864                      1012   -148      845
+  SINCE JUL 1   4572                      4386    186     4106
+
+ COOLING
+  YESTERDAY        0                         1     -1        0
+  MONTH TO DATE   46                         6     40       14
+  SINCE MAR 1     53                         7     46       14
+  SINCE JAN 1     53                         7     46       14
+...................................................................
+
+
+WIND (MPH)
+  HIGHEST WIND SPEED    15   HIGHEST WIND DIRECTION    NE (50)
+  HIGHEST GUST SPEED    21   HIGHEST GUST DIRECTION    NE (40)
+  AVERAGE WIND SPEED     6.6
+
+
+SKY COVER
+  AVERAGE SKY COVER 0.6
+
+
+WEATHER CONDITIONS
+THE FOLLOWING WEATHER WAS RECORDED YESTERDAY.
+  LIGHT RAIN
+  FOG
+
+
+RELATIVE HUMIDITY (PERCENT)
+ HIGHEST    96          1200 AM
+ LOWEST     49           300 PM
+ AVERAGE    73
+
+..........................................................
+
+
+THE CENTRAL PARK NY CLIMATE NORMALS FOR TODAY
+NORMAL HIGH    66
+NORMAL LOW     49
+
+$$

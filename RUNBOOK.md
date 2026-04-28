@@ -422,6 +422,82 @@ or `crash:*` rows on either collector are the signal worth investigating.
 - See `TECHDEBT.md` for the contingency plan if Open-Meteo's free
   tier is rate-limited or removed.
 
+## Observation backfill operations (Phase 3c-ii)
+
+The backtest harness needs ground-truth daily-high temperatures to
+score forecast skill. We pull these from Iowa State Mesonet's archive
+of NWS-NY/Upton (KOKX) CLINYC reports — the same source used to verify
+the 2026-04-26 settlement manually.
+
+### Run the backfill
+
+```
+cd /root/kalshi-bot-v2
+
+# Default: 90 days back from yesterday
+.venv/bin/python scripts/backfill_observations.py
+
+# Specific date range
+.venv/bin/python scripts/backfill_observations.py \
+    --start-date 2026-01-26 --end-date 2026-04-26
+
+# Re-pull a single date (idempotent — safe to re-run)
+.venv/bin/python scripts/backfill_observations.py \
+    --start-date 2026-04-26 --end-date 2026-04-26
+```
+
+Rate-limited at 1 request per 2 seconds out of respect for Iowa
+State's free service. A 90-day backfill takes ~6 minutes.
+
+### Spot-check after backfill
+
+The backfill is silent on accuracy — it writes whatever the parser
+extracts. Always spot-check 5 random dates against an independent
+source (weather.com, wunderground, or NWS direct) before trusting
+the data for backtest evaluation.
+
+```
+sqlite3 -header -column data/observations_prod.db "
+SELECT date, observed_high_f, observed_low_f, time_of_high, time_of_low
+FROM observations
+ORDER BY RANDOM() LIMIT 5;
+"
+```
+
+The 2026-04-26 row should always show **high=57°F** — that matches
+our manual settlement-day verification and is the canonical
+sanity-check date for this backfill.
+
+### Parse failures
+
+The script logs a WARNING for each date that:
+
+  - Has no CLINYC issuance (rare — usually a NWS service outage)
+  - Has both temperature fields as `MM` (extremely rare; typically
+    a sensor outage at Central Park)
+  - Has a parser failure (the regex didn't match the format)
+
+Parse failures get an entry in TECHDEBT.md with the failing date
+and a sample of the raw text. The raw_cli_text column on every
+stored row preserves the source so we can re-parse later if the
+parser turns out to be wrong on edge cases.
+
+### Schema
+
+```sql
+CREATE TABLE observations (
+    date            TEXT PRIMARY KEY,    -- ISO YYYY-MM-DD
+    station_id      TEXT NOT NULL,        -- 'KNYC' (Central Park)
+    observed_high_f INTEGER,              -- NULL if MM
+    observed_low_f  INTEGER,              -- NULL if MM
+    time_of_high    TEXT,                 -- 'DDD AM/PM' or NULL
+    time_of_low     TEXT,
+    fetched_at_ms   INTEGER NOT NULL,
+    source          TEXT NOT NULL,        -- 'iastate_mesonet_clinyc'
+    raw_cli_text    TEXT NOT NULL         -- full report body for re-parse
+);
+```
+
 ## Phase 6 will add
 
 - Manual flatten procedure
