@@ -498,6 +498,87 @@ CREATE TABLE observations (
 );
 ```
 
+## Validating historical forecast data (Phase 3c-i)
+
+Open-Meteo offers a historical-forecast endpoint at
+``https://historical-forecast-api.open-meteo.com/v1/forecast`` whose
+documentation describes the dataset as *"continuously assembling
+weather forecasts, concatenating the first hours of each model
+update."* That language indicates **predictions made at the time**,
+not reanalysis. The Phase 3c-iii backfill plan depends on this being
+true — if the historical-forecast values are silently reanalysis-
+contaminated, every backtest result becomes suspect.
+
+### When to run validation
+
+  - Before any large-scale historical-forecast backfill (3c-iii).
+  - Re-run periodically (~quarterly) to catch any silent provider-
+    side change to the dataset.
+  - After Open-Meteo announces any change to the historical API.
+
+### Run
+
+```
+cd /root/kalshi-bot-v2
+
+# Validate against all dates in our live forecast DB
+.venv/bin/python scripts/validate_historical_forecast.py
+
+# Specific date range
+.venv/bin/python scripts/validate_historical_forecast.py \
+    --start-date 2026-04-26 --end-date 2026-04-26
+
+# Override report directory
+.venv/bin/python scripts/validate_historical_forecast.py \
+    --report-out /tmp/my-validation-run
+```
+
+Default report path: ``data/validation/forecast_validation_<UTC>/``.
+Each run creates two files: ``validation.json`` (full structured
+result) and ``summary.md`` (human-readable tables).
+
+Rate-limited at 1 request per second; a 5-model × N-date validation
+takes roughly 5N seconds.
+
+### Reading the result
+
+The script tags each (model, target_date) pair as one of:
+
+| Classification        | Meaning |
+|-----------------------|---------|
+| ``tight``             | max_abs_diff ≤ 0.5 °F — strong fidelity |
+| ``loose``             | 0.5 < max_abs_diff ≤ 2.0 °F — acceptable noise |
+| ``suspicious``        | max_abs_diff > 2.0 °F — possible reanalysis taint |
+| ``no_live_data``      | gap on our side; comparison not possible |
+| ``no_historical_data``| gap on Open-Meteo's side |
+
+The script does NOT decide pass/fail. Read ``summary.md`` and look at:
+
+  - **Per-model summary table** — does any model have many
+    `suspicious` entries? Pattern matters more than a single point.
+  - **Pair-level results table** — are suspicious entries
+    concentrated on specific dates (suggests one bad model run) or
+    spread across all dates (suggests systematic reanalysis taint)?
+  - **Pair-level hour data in validation.json** — for any
+    suspicious entry, look at which hour of day has the largest
+    delta. Reanalysis taint typically shows up at the hours when
+    the actual observed extremes occurred (i.e., the historical
+    "forecast" magically nailed the observed peak).
+
+### Greenlight criteria for 3c-iii
+
+Suggested rule of thumb (operator's call, not script's):
+
+  - All models tight or loose with ≤ 5% suspicious → greenlight.
+  - One model with > 20% suspicious, others clean → exclude that
+    model from backfill, greenlight the rest, document the exclusion
+    in TECHDEBT.md.
+  - Multiple models with > 20% suspicious → DO NOT backfill.
+    Investigate Open-Meteo's dataset construction; consider
+    alternative sources (NOAA, ECMWF S3 open data).
+
+The validation report is the input to that decision — never skip it.
+
 ## Phase 6 will add
 
 - Manual flatten procedure
