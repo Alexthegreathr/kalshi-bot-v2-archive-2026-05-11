@@ -87,6 +87,7 @@ class ForecastRow:
     target_hour: int | None
     variable: str
     value: float
+    effective_lead_time_hours: int | None = None
 
 
 # ===== loaders =====
@@ -187,17 +188,36 @@ def load_forecast_rows(
     out: list[ForecastRow] = []
     uri = f"file:{forecasts_db}?mode=ro"
     with sqlite3.connect(uri, uri=True) as conn:
-        rows = conn.execute(
+        # Defence in depth: detect whether the schema includes
+        # effective_lead_time_hours so this loader keeps working
+        # against pre-Phase-3c-iii fixtures (where the column does
+        # not exist). When absent, we set the field to None on every
+        # row — the harness still works, it just doesn't have lead
+        # times to surface.
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(forecasts)")}
+        has_lead = "effective_lead_time_hours" in cols
+        sql = (
+            """
+            SELECT id, fetched_at, model, target_date, target_hour,
+                   variable, value, effective_lead_time_hours
+            FROM forecasts
+            WHERE fetched_at BETWEEN ? AND ?
+            ORDER BY fetched_at, id
+            """
+            if has_lead else
             """
             SELECT id, fetched_at, model, target_date, target_hour,
                    variable, value
             FROM forecasts
             WHERE fetched_at BETWEEN ? AND ?
             ORDER BY fetched_at, id
-            """,
-            (start_ms, end_ms),
+            """
         )
+        rows = conn.execute(sql, (start_ms, end_ms))
         for r in rows:
+            lead: int | None = None
+            if has_lead and r[7] is not None:
+                lead = int(r[7])
             out.append(
                 ForecastRow(
                     row_id=int(r[0]),
@@ -207,6 +227,7 @@ def load_forecast_rows(
                     target_hour=None if r[4] is None else int(r[4]),
                     variable=str(r[5]),
                     value=float(r[6]),
+                    effective_lead_time_hours=lead,
                 )
             )
     return out
@@ -279,20 +300,39 @@ def forecast_state_at(
 ) -> ForecastState:
     """Build a ``ForecastState`` keeping the most recent value per
     ``(model, target_date, target_hour, variable)`` key, restricted
-    to rows with ``fetched_at_ms < now_ms`` (strict)."""
-    keep: dict[ForecastKey, tuple[int, int, float]] = {}
-    # Tuple stores (fetched_at_ms, row_id, value) so ties are broken by id.
+    to rows with ``fetched_at_ms < now_ms`` (strict).
+
+    Lead time is carried in ``ForecastState.lead_times`` from the
+    same row that wins the (fetched_at, row_id) tiebreak — i.e. the
+    lead time of the most-recent fetch for each key.
+    """
+    # Tuple stores (fetched_at_ms, row_id, value, lead) so ties are
+    # broken by id and the winning row's lead travels with its value.
+    keep: dict[
+        ForecastKey, tuple[int, int, float, int | None]
+    ] = {}
     for r in rows:
         if r.fetched_at_ms >= now_ms:
             continue
         key: ForecastKey = (r.model, r.target_date, r.target_hour, r.variable)
         existing = keep.get(key)
-        candidate = (r.fetched_at_ms, r.row_id, r.value)
-        if existing is None or candidate > existing:
+        candidate = (
+            r.fetched_at_ms, r.row_id, r.value, r.effective_lead_time_hours,
+        )
+        # Compare on (fetched_at, row_id) only so the value/lead don't
+        # affect which row wins.
+        if existing is None or candidate[:2] > existing[:2]:
             keep[key] = candidate
     forecasts: dict[ForecastKey, float] = {k: v[2] for k, v in keep.items()}
+    lead_times: dict[ForecastKey, int | None] = {
+        k: v[3] for k, v in keep.items()
+    }
     latest = max((v[0] for v in keep.values()), default=None)
-    return ForecastState(forecasts=forecasts, latest_fetched_at_ms=latest)
+    return ForecastState(
+        forecasts=forecasts,
+        lead_times=lead_times,
+        latest_fetched_at_ms=latest,
+    )
 
 
 # ===== helpers =====

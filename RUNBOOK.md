@@ -579,6 +579,39 @@ Suggested rule of thumb (operator's call, not script's):
 
 The validation report is the input to that decision — never skip it.
 
+## Pinning a forecasts-DB snapshot for reproducibility
+
+The Phase 3c-iii backfill writes new rows into `data/forecasts_prod.db`
+alongside the live-collected stream. If you need to reproduce a
+backtest result against a frozen snapshot of the data — for paper
+review, regulatory inspection, or comparing two strategy variants
+fairly — copy the DB file before the next collector cycle modifies it:
+
+```bash
+cp data/forecasts_prod.db data/forecasts_prod.db.snapshot-$(date -u +%Y%m%d)
+```
+
+To run a backtest against the snapshot, point the harness at the
+snapshot path instead of the live DB:
+
+```bash
+python scripts/backtest.py --forecasts-db data/forecasts_prod.db.snapshot-20260428
+```
+
+Snapshots are deliberately out-of-script — there is no programmatic
+"freeze" inside the backfill or validator scripts because:
+
+1. The cost of a `cp` of a few-MB SQLite file is negligible
+2. Snapshots are reviewable with normal SQLite tooling
+3. Multiple snapshots can coexist with different naming
+4. The semantics of "reproducibility" are the operator's call, not
+   the script's — different downstream consumers want different
+   freeze points
+
+For long-term archival, gzip the snapshot. The backfill rows are
+small (~10k rows per backfill window) so even a year of snapshots is
+< 100 MB compressed.
+
 ## Phase 6 will add
 
 - Manual flatten procedure
@@ -688,3 +721,119 @@ Update this appendix when:
   of them.
 - The watchlist expands beyond KXHIGHNY (the curve shape may be
   series-specific).
+
+### Validators can lie as confidently as the data they validate
+
+On 2026-04-27, the first run of `scripts/validate_historical_forecast.py`
+returned a strong negative verdict: **9 of 9 pairs flagged
+`suspicious`, with max_abs_diff values clustered between 8°F and 20°F**.
+Read literally, this would have killed Phase 3c-iii — historical-forecast
+fidelity that bad would mean Open-Meteo's archive endpoint is reanalysis
+(future-information contamination), and any backtest built on it would
+be fiction.
+
+The actual cause was a timezone bug in the validator itself. The live
+collector requests forecasts in `America/New_York`, so its hourly
+indexing is local. The validator's first cut requested
+`historical-forecast` in UTC and indexed by UTC hour, then paired by
+hour-number against local-time live data. The 4-hour shift mapped onto
+the EDT offset almost exactly — a structural fingerprint, not data
+corruption.
+
+**Lesson — when a validator returns a strong negative verdict,
+sanity-check the validator before acting on the verdict.** Specifically:
+
+- A discrepancy pattern that is *too consistent* — every pair fails by
+  roughly the same amount, in the same direction — is much more often a
+  bug in the validator than a uniform property of the data.
+- A discrepancy pattern with *suspicious structure* — multiples of 4 or
+  5 hours, multiples of 24, exact unit-conversion factors (5/9, 9/5,
+  1.8, 273.15) — is almost certainly a units/timezone/index issue in
+  the comparator.
+- Before drawing conclusions from a "fail" verdict, run the validator
+  against a control where you *know* the answer (e.g., compare a model
+  against itself, or against a hand-picked pair you've already verified
+  by eye). If the control fails too, the validator is broken.
+- Negative verdicts that would cancel a phase deserve at least the same
+  scrutiny as positive verdicts that would greenlight a phase. The cost
+  of a false-fail is abandoned work; the cost of a false-pass is a
+  silently wrong backtest. Both are expensive — neither should be
+  rubber-stamped.
+
+The fix on the validator side was to pin the historical-forecast request
+to `America/New_York` so its hour indexing matches the live collector
+(`forecast.py:TIMEZONE`, also documented in the validator source).
+
+Bonus operational note: when iterating on the validator, you do not
+need to restart the forecast collector. The live forecasts the
+validator reads are produced by the collector; the validator itself is
+read-only. Restarts thrash a long-running process for no benefit.
+
+### Three fingerprints of a subtly-different historical-forecast archive
+
+Historical forecast archives — anywhere we get historical model output
+from, not just Open-Meteo — can be subtly different from the live
+forecast stream they appear to be archiving, and the difference is not
+always disclosed. The 2026-04-28 probe of Open-Meteo's
+historical-forecast endpoint surfaced three fingerprints worth knowing.
+None are catastrophic if recognized; they just mean the archive
+answers a different question than the operator assumed. Catching them
+*before* they shape strategy design is the work.
+
+1. **Suspicious accuracy across all dates (reanalysis pinning).** If
+   every model on every date is within ½°F of the observed value,
+   the archive is almost certainly model-fitted-to-observations
+   reanalysis, not real forecasts. Real day-ahead skill on daily
+   highs is 1–3°F average error; a uniform sub-½°F result is more
+   precise than the underlying forecast process can produce. Detect
+   by counting `suspiciously_accurate` (signal #2 in the validator)
+   across many dates and many models — if it dominates the
+   distribution, suspect contamination.
+
+2. **Zero or near-zero `large_miss` events (curation).** Real
+   forecasts bust occasionally: cold fronts arrive late, sea-breezes
+   surprise, severe-convective blow-ups change the temperature
+   regime mid-afternoon. A real archive should contain forecast
+   busts of 6°F+ at roughly 5–15% of dates depending on season and
+   location. An archive with **zero** large_misses across 30+ pairs
+   is a yellow flag: it might be (a) honestly serving short-lead
+   forecasts where skill is high, or (b) selectively serving the
+   "best available forecast in retrospect" rather than the forecast
+   that was actually delivered at the time. The validator's signal
+   #2 distribution makes this visible. Distinguishing (a) from (b)
+   needs to extend the probe to dates where forecasts *should* fail
+   (frontal passages, sudden warm-ups) and check whether the archive
+   at least sometimes lets a real bust through.
+
+3. **Models converging on truth too uniformly (post-hoc averaging).**
+   If five models on the same date all land within 0.5°F of each
+   other AND of the observation, the archive may be serving a
+   post-hoc ensemble mean dressed up as five separate model runs.
+   Real models disagree with each other — at least 1–2°F spread per
+   day is normal, and 4°F+ spread on hard-to-forecast days is
+   common. Detect by computing per-date model-spread (max − min
+   across models) on signal #2 and flagging any extended sequence of
+   sub-1°F spread.
+
+Two operational notes from the 2026-04-28 probe:
+
+- **`best_match` and `gfs_seamless` are byte-equivalent in
+  Open-Meteo as of 2026-04-28** (verified: 7 dates, 2018-01-15 to
+  2026-04-27, identical to two decimal places, both in archive and
+  in live data). For any ensemble or model-disagreement metric this
+  is a 4-model ensemble (best_match/gfs as one), not a 5-model
+  ensemble. See TECHDEBT.md for the 6-month re-validation plan.
+- **`icon_seamless` was suspiciously_accurate on 5 of 6 probe dates
+  (≤0.5°F vs observed)**, while the other models behaved more like
+  real forecasts. This is *not* automatically bad — DWD ICON's
+  ~13km grid resolves Central Park's microclimate better than the
+  ~25km grids of the other models, and genuine resolution advantage
+  can show up as anomalously good Central-Park-specific skill. But
+  it could also be archive policy. **The right operator response is
+  not to up- or down-weight ICON pre-emptively in any ensemble** —
+  let live-calibration data over time decide which interpretation is
+  right. Document the observation now so we don't re-litigate it
+  later. If after a few months of live data ICON's calibration looks
+  unusually good across many genuinely-hard forecast days, the
+  resolution-advantage hypothesis is winning. If it looks
+  artificially smooth, suspect curation.

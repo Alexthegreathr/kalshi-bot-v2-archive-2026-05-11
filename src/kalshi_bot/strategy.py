@@ -224,9 +224,21 @@ class ForecastState:
     ``latest_fetched_at_ms`` is ``None`` if no forecasts are present
     (e.g., backtest starts before the forecast collector did its first
     fetch). Strategies must handle this case gracefully.
+
+    ``lead_times`` is a parallel mapping from the same ``ForecastKey``
+    to the row's ``effective_lead_time_hours``. Phase 3d strategies
+    use this to enforce lead-time discipline: a strategy that
+    backtests against ~18 h-lead-time data must refuse to act on a
+    forecast value whose lead time is wildly different. Live rows
+    have computed lead times (target − fetched in NY local time);
+    backfilled rows have a fixed 18 h tag from Phase 3c-iii. A value
+    of ``None`` means the source row predates the lead-time backfill
+    — strategies should treat it as "lead time unknown" and choose
+    whether to use it.
     """
 
     forecasts: Mapping[ForecastKey, float] = field(default_factory=dict)
+    lead_times: Mapping[ForecastKey, int | None] = field(default_factory=dict)
     latest_fetched_at_ms: int | None = None
 
     def __post_init__(self) -> None:

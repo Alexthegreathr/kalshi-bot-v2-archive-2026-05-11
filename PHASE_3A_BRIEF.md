@@ -16,6 +16,72 @@ performance, features, or elegance.
 This is NOT the strategy itself. We're building the engine + two
 reference strategies. The real ensemble-vs-market strategy is Phase 3d.
 
+## Constraints from Phase 3c-i validation (read first)
+
+The Phase 3c-i probe of Open-Meteo's historical-forecast archive
+(2026-04-28; full report under
+`data/validation/forecast_validation_3c-iii_probe/`) surfaced three
+constraints that must be reflected in this harness from day one. Don't
+treat these as Phase 3d concerns to defer — getting them wrong in 3a
+will silently invalidate every backtest result we ever produce.
+
+1. **The ensemble has 4 members, not 5.** Open-Meteo's `best_match`
+   resolves to GFS for our location and is byte-equivalent to
+   `gfs_seamless` in both the archive and live data. Anywhere this
+   harness or its reference strategies aggregate per-model error,
+   compute model spread, or describe ensemble size, treat
+   `best_match` and `gfs_seamless` as a single member. The
+   collector keeps pulling both because the redundancy is a free
+   canary on the equivalence (see TECHDEBT.md).
+
+   In code: when reading from `forecasts_db`, the harness should
+   not treat the 5 model strings as 5 independent observations.
+   Either dedupe at read time (canonicalize `best_match` →
+   `gfs_seamless`), or expose a `canonical_model` column derived in
+   the harness so reference strategies and metrics can opt in. The
+   ensemble-vs-market strategy in 3d will need this to be
+   unambiguous; expose it cleanly here.
+
+2. **ICON gets neither preferential nor punitive weighting.** ICON's
+   archive shows anomalously high apparent skill on the probe dates
+   (~13 km grid resolution vs. ~25 km for the other models is the
+   benign explanation; archive curation is the alarming
+   explanation; we don't know yet). The reference strategies and
+   any later ensemble-mean code must weight ICON the same as the
+   other 3 models. Do not introduce any per-model weight
+   parameter pre-emptively biased toward or against ICON. Live
+   calibration data over coming months will decide.
+
+3. **The archive serves short-lead-time forecasts (~12–24h).** Per
+   Open-Meteo's documentation and confirmed empirically, the
+   archive endpoint returns "the first hours of each model
+   update" — i.e., short-lead forecasts, not multi-day-ahead
+   snapshots. The harness must:
+
+   - Refuse to admit a strategy that consumes forecast data more
+     than ~24 hours stale. Concretely: when constructing
+     `TickContext.forecast_state`, the harness should record the
+     `effective_lead_time_hours` for each (model, target_date,
+     target_hour) row and surface it to the strategy. Strategies
+     can choose to filter, but the harness must make this visible
+     so a strategy can't accidentally use a 5-day-old forecast as
+     if it were day-ahead skill.
+   - The reference `MidPriceStrategy` and `NullStrategy` don't use
+     forecast data and aren't affected. Phase 3d will be the first
+     real consumer.
+
+   Document this constraint in `docs/backtest_constraints.md` (new
+   file, terse) so a future maintainer sees it before reading the
+   strategy code.
+
+These three constraints come from a probe of 32 historical-vs-observed
+pairs across 7 dates spanning 2018-01-15 to 2026-04-27. An extended
+probe (22 dates total) is queued before Phase 3c-iii's full 60-day
+backfill runs. If the extended probe materially changes the picture,
+this section will be updated *before* you start coding 3a — if you
+read this section and the validation report referenced above is older
+than `git log -1 -- PHASE_3A_BRIEF.md`, ask before scaffolding.
+
 ## Strategy protocol
 
 Define a Strategy protocol in `src/kalshi_bot/strategy.py`:

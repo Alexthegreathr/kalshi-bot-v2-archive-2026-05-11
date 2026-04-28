@@ -277,6 +277,102 @@ log WARNING, try again at the next 6h tick."
 
 ---
 
+### 2026-04-28 — `best_match` and `gfs_seamless` are byte-equivalent in Open-Meteo
+
+**Opened:** 2026-04-28
+**Review by:** 2026-10-28 (6 months) OR if Open-Meteo announces a change to `best_match`'s model-selection algorithm, whichever comes first
+**Component:** Phase 3c (`scripts/validate_historical_forecast.py`),
+Phase 3d (ensemble probability model)
+
+The Phase 3c-i probe-validation run on 2026-04-28 found that
+Open-Meteo returns **identical hourly temperature values** for
+``best_match`` and ``gfs_seamless`` across every probe date tested
+(7 dates spanning 2018-01-15 through 2026-04-27, hour-by-hour
+agreement to two decimal places, in both the historical-forecast
+endpoint and our live-collected forecast stream). Open-Meteo's
+``best_match`` is documented as "select the best available model
+per location and time", but for Central Park, NY at our chosen
+latitude/longitude it currently always resolves to GFS in the
+archive and in live data.
+
+**Implication for Phase 3d:** the watchlist forecast collector
+queries 5 models (``best_match``, ``gfs_seamless``, ``ecmwf_ifs025``,
+``icon_seamless``, ``gem_seamless``), but we have a **4-member
+ensemble**, not 5. Treating ``best_match`` as an independent model
+in any ensemble-averaging or disagreement metric would double-count
+GFS and silently bias the result. This applies to:
+
+- Phase 3d ensemble-vs-market probability calculation
+- Any "model-spread" or "model-disagreement" feature
+- Any backtest metric that aggregates per-model errors
+
+**Action when triggered (review):**
+
+1. Re-run ``scripts/validate_historical_forecast.py --probe-dates``
+   on a fresh set of dates that includes a hot summer day, a cold
+   winter day, and a coastal-storm day. Confirm whether
+   ``best_match`` and ``gfs_seamless`` are still byte-equivalent.
+2. If equivalence holds: extend the 6-month review window. Document
+   the renewed verification in this entry.
+3. If equivalence breaks (best_match now picks ECMWF or ICON for
+   some date class): treat ``best_match`` as an independent
+   ensemble member again. Update Phase 3d ensemble code and any
+   model-disagreement metrics. Re-run a Phase 3a backtest on the
+   updated ensemble and note the change in metrics.
+
+**Why we keep collecting `best_match` despite the equivalence:**
+the live collector should keep pulling it for free (it's a separate
+HTTP request that costs ~1 second of API budget per cycle but
+gives us a continuous canary on the equivalence). If Open-Meteo
+ever changes the resolution rule, we want to detect it from our
+own data, not by reading their changelog.
+
+### 2026-04-28 — Open-Meteo historical-forecast archive serves short-lead forecasts only
+
+**Opened:** 2026-04-28
+**Review by:** when Phase 3d strategy design is finalized, OR if
+the extended probe (2026-04-28) flips this conclusion
+**Component:** Phase 3c-iii backfill, Phase 3d strategy framing
+
+Per Open-Meteo's own documentation the historical-forecast endpoint
+is "continuously assembling weather forecasts, concatenating the
+first hours of each model update". The Phase 3c-i probe validation
+confirms this empirically: across 32 historical-forecast-vs-observed
+pairs the mean ``|forecast_peak − observed_high|`` is roughly 1°F
+with **zero** large_misses (≥6°F) — consistent with **12–24 hour
+lead time**, not multi-day-ahead skill.
+
+**Implication for Phase 3d:** any backtest built on the
+historical-forecast archive can only validate strategies that make
+their decisions at the same lead time the archive represents.
+Phase 3d strategy design must:
+
+- Frame ensemble probability as a *short-lead* (≈1-day-ahead)
+  signal, not a multi-day-out signal
+- Only allow trade entries at the equivalent lead time relative to
+  KXHIGHNY settlement (i.e., the morning before settlement, or the
+  same trading day) — entries 3+ days out cannot be honestly
+  backtested with this data
+- Document this constraint inline in the strategy code, not just
+  in commits
+
+For KXHIGHNY this is probably fine: retail trading volume on these
+markets concentrates 0–2 days before settlement (per the price-
+discovery curve in the RUNBOOK appendix), and the live collector
+pulls forecasts every 6 hours, so day-ahead is the natural framing
+anyway.
+
+**Action when triggered:**
+
+1. If Phase 3d ever needs longer-lead-time signals, do not synthesize
+   them from this archive. Instead, either (a) pay for Open-Meteo's
+   full archive product if it provides multi-day-ahead snapshots,
+   (b) collect live forecasts for long enough to build a true
+   multi-day archive ourselves, or (c) drop the multi-day signal
+   from the strategy.
+2. Re-run the extended-probe validator if you suspect the archive
+   has been updated to serve longer-lead-time data.
+
 ### 2026-04-26 — per-series silence threshold may need tuning beyond KXHIGHNY
 
 **Opened:** 2026-04-26
