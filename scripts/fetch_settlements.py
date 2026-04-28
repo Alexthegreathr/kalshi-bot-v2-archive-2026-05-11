@@ -1,4 +1,4 @@
-"""Phase 3a entrypoint: pull authoritative settlement results from Kalshi.
+"""Phase 3a/3c entrypoint: pull authoritative settlement results from Kalshi.
 
 Populates ``data/settlements_<env>.db`` with one row per settled
 ticker. The backtest harness refuses to run on uncached settled
@@ -16,12 +16,16 @@ Usage:
         --ticker KXHIGHNY-26APR26-B57.5 \\
         --ticker KXHIGHNY-26APR26-B53.5
 
-    # All KXHIGHNY tickers in a date range (inclusive YYYY-MM-DD bounds):
+    # All settled tickers in a series within a date range (Phase 3c):
     python scripts/fetch_settlements.py \\
-        --series KXHIGHNY --start-date 2026-04-26 --end-date 2026-04-26
+        --series KXHIGHNY --start-date 2026-02-01 --end-date 2026-04-26
 
 The script:
   - Opens a ``KalshiClient`` (uses your existing ``.env`` for env+keys)
+  - In --series mode: paginates GET /markets?series_ticker=...&status=settled,
+    filters client-side by close_time within [start_date, end_date],
+    then fetches each ticker individually via /markets/{ticker} for
+    the full settlement record.
   - For each ticker: pulls /markets/{ticker}, checks status=finalized,
     extracts result + computes settled_at_ms, upserts into the cache.
   - Skips unsettled tickers loudly (prints a WARNING line and
@@ -33,7 +37,8 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from datetime import date, timedelta
+import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # Make src/ importable without `pip install -e .`
@@ -97,22 +102,82 @@ def _fetch_one(
     )
 
 
-def _expand_series_range(
-    *, series: str, start: date, end: date
-) -> list[str]:
-    """Generate KXHIGHNY-style tickers for [start, end].
+_LISTING_PAGE_LIMIT: int = 200
+_LISTING_MAX_PAGES: int = 200
+_LISTING_PAGE_SLEEP_SEC: float = 0.5
 
-    KXHIGHNY tickers look like ``KXHIGHNY-YYAPRDD-<bucket>``. We don't
-    know the buckets upfront, so we'd need to query Kalshi's series
-    listing — that's deferred. For now this function returns nothing
-    when called and the caller falls back to explicit --ticker flags.
+
+def _expand_series_range(
+    client: KalshiClient,
+    *,
+    series: str,
+    start: date,
+    end: date,
+    log: logging.Logger,
+) -> list[str]:
+    """Discover settled tickers in a series within [start, end].
+
+    Paginates ``GET /markets?series_ticker=<series>&status=settled`` and
+    filters client-side by ``close_time`` falling within the inclusive
+    ISO-date range. Returns the matching tickers in sorted order so
+    downstream processing is deterministic.
+
+    Bounded at ``_LISTING_MAX_PAGES`` pages of ``_LISTING_PAGE_LIMIT``
+    markets each (40k markets in total) — enough for many years of a
+    daily series. Sleeps briefly between pages out of respect for
+    Kalshi's rate limits.
     """
-    # Stub: the strike grid for KXHIGHNY varies day by day, so the
-    # caller should pass explicit tickers. This function exists so the
-    # CLI surface stays stable — when we add series-prefix discovery
-    # we wire it in here.
-    _ = series, start, end
-    return []
+    tickers: list[str] = []
+    cursor: str | None = None
+    pages = 0
+    seen_total = 0
+    seen_in_range = 0
+    while pages < _LISTING_MAX_PAGES:
+        params: dict[str, str] = {
+            "series_ticker": series,
+            "status": "settled",
+            "limit": str(_LISTING_PAGE_LIMIT),
+        }
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            data = client._signed_get("/markets", params=params)  # noqa: SLF001
+        except KalshiAPIError as exc:
+            log.warning(
+                "series listing API error on page %d: %s", pages, exc,
+            )
+            break
+        page = data.get("markets") or []
+        for m in page:
+            seen_total += 1
+            close_time = m.get("close_time")
+            if not close_time:
+                continue
+            try:
+                dt = datetime.fromisoformat(
+                    str(close_time).replace("Z", "+00:00")
+                )
+            except (TypeError, ValueError):
+                continue
+            d = dt.date()
+            if not (start <= d <= end):
+                continue
+            ticker = m.get("ticker")
+            if ticker:
+                tickers.append(str(ticker))
+                seen_in_range += 1
+        cursor = data.get("cursor") or None
+        pages += 1
+        if not cursor:
+            break
+        # Respect rate limits between pagination calls.
+        time.sleep(_LISTING_PAGE_SLEEP_SEC)
+    log.info(
+        "series listing: scanned %d markets across %d pages, "
+        "%d in range [%s, %s]",
+        seen_total, pages, seen_in_range, start, end,
+    )
+    return sorted(tickers)
 
 
 def main() -> int:
@@ -139,7 +204,8 @@ def main() -> int:
     )
     log = logging.getLogger("fetch_settlements")
 
-    tickers: list[str] = list(args.ticker)
+    explicit_tickers: list[str] = list(args.ticker)
+    series_range: tuple[str, date, date] | None = None
     if args.series:
         if not (args.start_date and args.end_date):
             log.error("--series requires --start-date and --end-date")
@@ -153,11 +219,9 @@ def main() -> int:
         if end < start:
             log.error("--end-date must be >= --start-date")
             return 2
-        tickers.extend(
-            _expand_series_range(series=args.series, start=start, end=end)
-        )
+        series_range = (args.series, start, end)
 
-    if not tickers:
+    if not explicit_tickers and series_range is None:
         log.error("no tickers specified — pass --ticker or --series")
         return 2
 
@@ -168,13 +232,46 @@ def main() -> int:
         return 2
 
     db_path = settlements_db_path(data_dir=_DATA_DIR, env=cfg.env)
-    log.info("fetch_settlements: env=%s db=%s tickers=%d",
-             cfg.env, db_path, len(tickers))
 
     written = 0
     failed = 0
     with KalshiClient(cfg) as client, SettlementsStore(db_path) as store:
-        for t in tickers:
+        # Expand --series first (uses the live client) so the discovery
+        # is logged before per-ticker fetches start.
+        all_tickers: list[str] = list(explicit_tickers)
+        if series_range is not None:
+            series, start, end = series_range
+            log.info(
+                "fetch_settlements: discovering series=%s tickers in "
+                "[%s, %s]", series, start, end,
+            )
+            discovered = _expand_series_range(
+                client, series=series, start=start, end=end, log=log,
+            )
+            log.info(
+                "fetch_settlements: discovered %d ticker(s) in series=%s",
+                len(discovered), series,
+            )
+            # De-duplicate: a user may pass both --ticker and --series.
+            seen = set(all_tickers)
+            for t in discovered:
+                if t not in seen:
+                    all_tickers.append(t)
+                    seen.add(t)
+
+        if not all_tickers:
+            log.warning(
+                "fetch_settlements: no tickers to fetch — series range "
+                "may be empty or all listings exhausted"
+            )
+            return 0
+
+        log.info(
+            "fetch_settlements: env=%s db=%s tickers=%d",
+            cfg.env, db_path, len(all_tickers),
+        )
+
+        for t in all_tickers:
             s = _fetch_one(client, t, log=log)
             if s is None:
                 failed += 1
