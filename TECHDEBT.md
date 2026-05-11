@@ -410,3 +410,276 @@ differ:
 Note: the `silence_threshold_s` constructor parameter already exists
 and is test-overridable, so this is a refactor (constant → mapping)
 rather than a from-scratch redesign.
+
+---
+
+### 2026-05-01 — `expiration_ts` unit interpretation (Unix seconds) unverified per Kalshi docs
+
+**Opened:** 2026-05-01
+**Review by:** Step 9 demo run (BLOCKING) — must verify before further demo trading
+**Component:** `src/kalshi_bot/client.py` (`_ORDER_EXPIRY_SECONDS`, `place_order`)
+
+The `expiration_ts` request field on `POST /portfolio/orders` is
+documented in the Kalshi OpenAPI spec only as `integer (int64)` —
+no unit is stated (seconds vs milliseconds). We currently send
+`int(time.time()) + 65`, treating it as **Unix seconds**, inferred
+from naming convention: Kalshi's WebSocket payloads explicitly use
+the `_ts_ms` suffix when they mean milliseconds (e.g., `created_ts_ms`,
+`last_updated_ts_ms`, `expiration_ts_ms`, `ts_ms`), and the unsuffixed
+`expiration_ts` is therefore presumed to be seconds.
+
+This presumption is unverified against actual exchange behavior.
+
+**Verification procedure (FIRST ACTION of step 9 demo run):**
+
+1. Place one demo order with `expiration_ts = int(time.time()) + 65`.
+2. Wait 30 seconds.
+3. Query the order's status via `GET /portfolio/orders/{order_id}` (or
+   the `get_orders` listing).
+4. Interpret:
+   - **Status `resting`** → unit is seconds, our interpretation is
+     correct. Resolve this entry.
+   - **Status `canceled` already** → unit is milliseconds (we sent
+     a timestamp that is far in the past in ms-terms, so the order
+     auto-cancelled instantly). Multiply our constant by 1000 (or
+     compute `int(time.time() * 1000) + 65_000`) and re-test.
+   - **Status `executed` or anything else** → investigate before
+     proceeding; do not assume.
+5. Whichever interpretation passes, pin it in
+   `tests/test_client_orders.py::test_place_order_expiration_ts_is_unix_seconds`
+   (or `_is_unix_milliseconds`) and update both the constant and this
+   entry to "resolved on YYYY-MM-DD".
+
+**This entry is BLOCKING for step 9 demo execution.** Step 2
+(executor) and step 3+ (halt checks, deployment state, preflight,
+tests) can proceed without it; the executor is unit-agnostic until
+it actually places orders.
+
+The risk if this is missed: every order is rejected or auto-cancelled
+silently and the demo run reports zero fills, looking like a
+strategy/edge problem rather than a units bug.
+
+---
+
+### 2026-05-01 — Banker's rounding on half-cent fee values
+
+**Opened:** 2026-05-01
+**Review by:** 2026-11-01 (6 months) OR before scaling beyond $1000 trial capital, whichever comes first
+**Component:** `src/kalshi_bot/models.py` (`dollars_string_to_cents`)
+
+`dollars_string_to_cents` quantizes Kalshi's decimal-string prices
+and fees with `Decimal.quantize(Decimal("1"))`, which uses
+`ROUND_HALF_EVEN` (banker's rounding) by default. A reported fee of
+`"0.0050"` (half a cent) parses to **0 cents**, not 1, and a fee of
+`"0.0150"` parses to **2 cents**, not 1.
+
+For the Phase 5 trial at $150 capital, the cumulative drift is
+sub-dollar across the entire trial (per-fill rounding error is
+≤ 0.5 cents, fill volume across 30 days at this scale is bounded by
+the per-day intent volume × number of trading days), so this is not
+worth fixing during the trial.
+
+**Action when triggered (6-month review or before scaling):**
+
+1. Sample the actual fee distribution from the trial's
+   `data/execution_<env>.db` to count how many fills landed on
+   exact half-cent boundaries.
+2. If non-trivial (>5% of fills), switch to `ROUND_HALF_UP` or
+   match whatever rounding convention Kalshi's settlement system
+   uses (verify by reconciling our computed `fee_cost_cents` total
+   against Kalshi's reported total fees on a sample of orders).
+3. Add a regression test that pins the chosen rounding mode against
+   a half-cent input.
+
+The risk if this is missed at scale: at $5,000+ capital with
+order volume scaling proportionally, the cumulative half-cent
+rounding error can exceed $1 over 30 days, which materially
+distorts the live-vs-backtest fee reconciliation that the
+calibration framework relies on.
+
+---
+
+### 2026-05-01 — fcntl-based file lock around ExecutionStore initialisation
+
+**Opened:** 2026-05-01
+**Review by:** Triggered if and when we plan to run multiple executor processes simultaneously (not planned for this trial)
+**Component:** `src/kalshi_bot/execution/store.py`
+
+The single-writer invariant on ``data/execution_<env>.db`` is documented
+in three places:
+
+  - ``src/kalshi_bot/execution/__init__.py`` module docstring
+  - ``src/kalshi_bot/execution/store.py`` module docstring (block-comment
+    banner at top)
+  - ``src/kalshi_bot/execution/executor.py`` module docstring
+
+Structurally, the architecture guarantees a single writer because:
+
+  - Only the Executor instantiates ExecutionStore in production code
+    paths (run_bot.py creates exactly one).
+  - UserStreamCollector receives WS events via callbacks and forwards
+    them through the executor — it does not open its own DB connection.
+  - All read-only consumers (status report, preflight, reconciliation
+    scripts) open in read-only mode.
+
+This is sufficient as long as we run exactly one executor process at a
+time, which is the binding constraint for the entire Phase 5 trial.
+
+**Action when triggered (if/when we plan to run multiple executor processes):**
+
+1. Add fcntl-based exclusive file lock acquired in ``ExecutionStore.__init__``,
+   released in ``ExecutionStore.close``.
+2. The lock file path is ``data/execution_<env>.db.lock`` (separate file
+   so SQLite's own locking doesn't conflict).
+3. On lock-acquisition failure, raise a typed exception
+   ``ExecutionStoreLockError`` with the PID of the existing holder
+   (read from the lock file's content).
+4. Update the module docstring to remove "documented contract" language
+   and replace with "enforced via fcntl lock".
+5. Add tests: two ExecutionStore instances against the same path; the
+   second must fail loudly with the typed exception.
+
+The risk if missed: a second executor process opening the same DB file
+would corrupt the audit trail, since SQLite WAL mode permits concurrent
+writers but our executor logic assumes exclusive ownership of the
+``deployment_state`` row, the ``orders.client_order_id`` UNIQUE
+constraint timing, and so on.
+
+---
+
+### 2026-05-01 — Position computation must switch from orders-aggregate proxy to fills-derived in step 5
+
+**Opened:** 2026-05-01
+**Review by:** Phase 5 step 5 (run_bot.py build) — BLOCKING for production deployment
+**Component:** `src/kalshi_bot/execution/executor.py` (`_compute_local_positions`)
+
+In step 2, ``Executor._compute_local_positions`` aggregates non-terminal
+``orders.count`` per ticker as a proxy for "what positions does our
+local DB believe we hold." This is sufficient for step 2's
+reconciliation surface (cold start vs. resume vs. mismatch on first
+boot), but it is NOT correct production behavior:
+
+  - An order placed for 5 contracts that fills only 3 still contributes
+    5 to the proxy, even though the actual position is 3.
+  - A cancelled-after-partial-fill order contributes 0 (terminal status)
+    even though the partial fill is still a real position.
+
+**Required action (step 5 build requirement, NOT a step 9 contingency):**
+
+In step 5's ``run_bot.py``, the position computation switches to
+fills-derived:
+
+  position(ticker) = sum(fill.count for fill in fills where fill.ticker = ticker
+                         and fill.action = 'buy')
+                   - sum(fill.count for fill in fills where fill.ticker = ticker
+                         and fill.action = 'sell')
+
+The orders-aggregate proxy may stay as a fallback/diagnostic (for
+example, used only when fills are unavailable, or surfaced as a
+secondary sanity check), but the primary "what is my position" answer
+must come from the fills table.
+
+**Specific tests to add in step 5:**
+
+1. Partial-fill case: order for 5, fill for 3, terminal status → fills-derived
+   says position=3 (proxy says 5, would be wrong).
+2. Cancelled-after-partial: order for 5, fill for 2, then cancelled →
+   fills-derived says position=2 (proxy says 0, would be wrong).
+3. Multiple orders same ticker: sum across orders correctly.
+4. Reconciliation against Kalshi positions is computed with the same
+   fills-derived value, so the cold-start/match/mismatch verdicts
+   continue to work.
+
+The risk if this is missed at step 5: position reconciliation in
+production would surface false-positive mismatches (proxy-vs-Kalshi
+divergence is real and grows with every partial fill) and lock the
+executor at startup with a `PositionMismatchError` that is actually
+the bot's own accounting flaw, not a real account-level discrepancy.
+
+---
+
+### 2026-05-01 — Step 9 demo-run report must include cost-basis discrepancy distribution
+
+**Opened:** 2026-05-01
+**Review by:** Step 9 demo-run report design (BLOCKING for the 24-hour summary)
+**Component:** `scripts/run_bot.py` exit summary, step-9 demo-run report
+
+The step-5b settlements module logs a
+`lifecycle.kind='reconciliation'` row of type
+`settlement_cost_basis_discrepancy` whenever Kalshi's reported cost
+basis differs from our local fills' sum for the same ticker. Per the
+trust-policy implication documented in
+`src/kalshi_bot/execution/settlements.py`, these lifecycle entries
+are the ONLY signal that our internal accounting is drifting from
+Kalshi's authoritative numbers.
+
+**Required action when designing the step-9 24-hour demo report:**
+
+The report must surface as a first-class metric:
+
+1. Total count of `settlement_cost_basis_discrepancy` lifecycle
+   entries during the 24-hour window.
+2. Magnitude distribution: min, p50, p90, p99, max of the absolute
+   value of `delta_cents` across those entries.
+3. Directional sign distribution: count of positive deltas
+   (kalshi > local) vs. negative deltas (kalshi < local). A roughly
+   50/50 split is rounding noise. Skewed splits indicate systematic
+   drift.
+4. The list of discrepant tickers with each individual delta — small
+   enough to fit in the report at trial scale.
+
+A directional skew or growing-magnitude pattern over a longer trial
+is the early signal that bears investigation BEFORE scaling capital
+beyond the $150 trial. The step-9 review should not greenlight
+production deployment if the distribution shows systematic
+accumulation in one direction.
+
+The report's first paragraph after the headline should call this
+out explicitly even when the numbers look fine — "no systematic
+drift detected" is the right finding to record, but it must be
+recorded, not omitted.
+
+---
+
+### 2026-05-01 — Step 7 reconcile_positions.py must emit fills-derived diagnostic detail
+
+**Opened:** 2026-05-01
+**Review by:** Step 7 (`scripts/reconcile_positions.py` build) — BLOCKING for that script's UX
+**Component:** `scripts/reconcile_positions.py` (not yet implemented)
+
+When `reconcile_positions.py` lands in step 7, it will use the
+fills-derived position computation from
+`src/kalshi_bot/execution/positions.py` (introduced in step 5c).
+
+For each mismatched ticker between local DB and Kalshi, the
+diagnostic output must show:
+
+  - Local `held_count` (output of `compute_position_states`)
+  - Kalshi `held_count` (from `/portfolio/positions`)
+  - Local `filled_count_total` for the ticker (from fills aggregation)
+  - Local `settled_count_total` for the ticker (from settlements
+    aggregation)
+  - The computation: `filled - settled = held` shown explicitly so
+    the operator can verify the math
+  - Per-side breakdown when both yes and no are present
+
+This level of detail is what makes operator-at-11pm investigation
+possible. Without it, halts are black boxes. The output should be
+copy-pasteable into a debugging notebook or a Linear ticket without
+needing additional queries.
+
+The `PositionStateInvariantError` raised by
+`compute_position_states` (when settled > filled for any (ticker,
+side)) must surface the same level of detail in its message, since
+the executor's startup path catches that error and exits before
+`reconcile_positions.py` would normally run.
+
+The risk if this is missed at step 7: a real production
+position mismatch would leave the operator staring at "halt:
+position mismatch on KXHIGHNY-26MAY01-B57.5" with no further
+context, having to write ad-hoc SQL queries against
+`data/execution_<env>.db` at 11pm to figure out whether it's a
+settlement-detection bug, a fill-attribution bug, or a real
+account-level discrepancy. Designing the diagnostic shape now,
+when the data model is fresh, is much cheaper than retrofitting
+under pressure.

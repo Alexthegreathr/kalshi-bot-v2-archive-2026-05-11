@@ -11,7 +11,7 @@ warning, and we don't want a benign extension to crash the bot.
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -191,6 +191,282 @@ def _coerce_price_cents(raw: Any) -> int | None:
         except ValueError:
             return None
     return None
+
+
+OrderSide = Literal["yes", "no"]
+OrderAction = Literal["buy", "sell"]
+OrderType = Literal["limit", "market"]
+OrderStatus = Literal["resting", "canceled", "executed"]
+
+
+def _maybe_count(v: Any) -> Any:  # noqa: ANN401 — pydantic validator
+    """Validator helper for Kalshi's count fields.
+
+    Kalshi returns counts as either integers (legacy `count`) or
+    fixed-point decimal strings with 2 decimals (newer `*_fp` fields,
+    e.g. "5.00"). Phase 5 only deals in whole contracts, so we coerce
+    to int and refuse fractional values rather than rounding silently.
+    """
+    if v is None or isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        if v == "":
+            return None
+        d = Decimal(v)
+        as_int = d.to_integral_value()
+        if as_int != d:
+            raise ValueError(
+                f"fractional contract count not supported in Phase 5: {v!r}"
+            )
+        return int(as_int)
+    return v
+
+
+class Order(_KalshiModel):
+    """One order from /portfolio/orders or POST /portfolio/orders.
+
+    Prices are exposed as integer cents. Counts are exposed as integers
+    (whole contracts only — fractional counts raise at parse time).
+    Timestamps are kept as ISO-8601 strings; Phase 5's executor uses
+    these only for audit logging, not for control flow, so the cost of
+    parsing them into datetime is unjustified here.
+    """
+
+    order_id: str
+    client_order_id: str | None = None
+    ticker: str
+    side: OrderSide
+    action: OrderAction
+    type: OrderType | None = None
+    status: OrderStatus
+
+    yes_price_cents: int | None = Field(default=None)
+    no_price_cents: int | None = Field(default=None)
+
+    fill_count: int | None = Field(default=None)
+    remaining_count: int | None = Field(default=None)
+    initial_count: int | None = Field(default=None)
+
+    created_time: str | None = None
+    last_update_time: str | None = None
+    expiration_time: str | None = None
+
+    @field_validator("yes_price_cents", "no_price_cents", mode="before")
+    @classmethod
+    def _parse_price(cls, v: Any, info: Any) -> Any:  # noqa: ANN401
+        return _maybe_cents(v)
+
+    @field_validator(
+        "fill_count", "remaining_count", "initial_count", mode="before"
+    )
+    @classmethod
+    def _parse_count(cls, v: Any, info: Any) -> Any:  # noqa: ANN401
+        return _maybe_count(v)
+
+
+class Fill(_KalshiModel):
+    """One user_fills WebSocket message, parsed.
+
+    Field naming intentionally diverges from Kalshi's WS payload to
+    match our internal vocabulary: `market_ticker` → `ticker`, `count_fp`
+    → `count`, `*_dollars` → `*_cents`, `fee_cost` → `fee_cost_cents`,
+    `post_position_fp` → `post_position`.
+    """
+
+    trade_id: str
+    order_id: str
+    client_order_id: str | None = None
+    ticker: str
+    side: OrderSide
+    action: OrderAction
+    count: int
+    yes_price_cents: int | None = Field(default=None)
+    no_price_cents: int | None = Field(default=None)
+    is_taker: bool
+    fee_cost_cents: int = Field(default=0)
+    ts_ms: int
+    post_position: int | None = Field(default=None)
+    purchased_side: OrderSide | None = None
+
+    @field_validator("yes_price_cents", "no_price_cents", mode="before")
+    @classmethod
+    def _parse_price(cls, v: Any, info: Any) -> Any:  # noqa: ANN401
+        return _maybe_cents(v)
+
+    @field_validator("count", "post_position", mode="before")
+    @classmethod
+    def _parse_count(cls, v: Any, info: Any) -> Any:  # noqa: ANN401
+        return _maybe_count(v)
+
+    @field_validator("fee_cost_cents", mode="before")
+    @classmethod
+    def _parse_fee(cls, v: Any, info: Any) -> Any:  # noqa: ANN401
+        if v is None:
+            return 0
+        return _maybe_cents(v)
+
+
+def parse_order(raw: dict[str, Any]) -> Order:
+    """Parse a Kalshi order dict into our Order model.
+
+    Handles both shapes Kalshi may return:
+      - integer-cent fields (`yes_price`, `no_price`)
+      - decimal-string fields (`yes_price_dollars`, `no_price_dollars`)
+      - fixed-point count strings (`fill_count_fp`, `remaining_count_fp`,
+        `initial_count_fp`) and legacy integer counts.
+    """
+    mapped = dict(raw)
+    if "yes_price_dollars" in mapped:
+        mapped.setdefault("yes_price_cents", mapped.pop("yes_price_dollars"))
+    elif "yes_price" in mapped and "yes_price_cents" not in mapped:
+        mapped["yes_price_cents"] = mapped.pop("yes_price")
+    if "no_price_dollars" in mapped:
+        mapped.setdefault("no_price_cents", mapped.pop("no_price_dollars"))
+    elif "no_price" in mapped and "no_price_cents" not in mapped:
+        mapped["no_price_cents"] = mapped.pop("no_price")
+    for fp_key, target_key in (
+        ("fill_count_fp", "fill_count"),
+        ("remaining_count_fp", "remaining_count"),
+        ("initial_count_fp", "initial_count"),
+    ):
+        if fp_key in mapped and target_key not in mapped:
+            mapped[target_key] = mapped.pop(fp_key)
+    return Order.model_validate(mapped)
+
+
+def parse_fill(raw: dict[str, Any]) -> Fill:
+    """Parse a fill WebSocket payload (the `msg` object) into our Fill model.
+
+    Kalshi's WS uses `market_ticker`, `count_fp`, `yes_price_dollars`,
+    `no_price_dollars`, `fee_cost` (decimal string), `ts_ms`,
+    `post_position_fp`. Map them onto our internal names at the
+    boundary.
+    """
+    mapped = dict(raw)
+    if "market_ticker" in mapped and "ticker" not in mapped:
+        mapped["ticker"] = mapped.pop("market_ticker")
+    if "count_fp" in mapped and "count" not in mapped:
+        mapped["count"] = mapped.pop("count_fp")
+    if "yes_price_dollars" in mapped:
+        mapped.setdefault("yes_price_cents", mapped.pop("yes_price_dollars"))
+    if "no_price_dollars" in mapped:
+        mapped.setdefault("no_price_cents", mapped.pop("no_price_dollars"))
+    if "fee_cost" in mapped and "fee_cost_cents" not in mapped:
+        mapped["fee_cost_cents"] = mapped.pop("fee_cost")
+    if "post_position_fp" in mapped and "post_position" not in mapped:
+        mapped["post_position"] = mapped.pop("post_position_fp")
+    if "ts" in mapped and "ts_ms" not in mapped:
+        # Legacy seconds-resolution field; convert to ms for parity.
+        ts = mapped.pop("ts")
+        if isinstance(ts, int):
+            mapped["ts_ms"] = ts * 1000
+    return Fill.model_validate(mapped)
+
+
+MarketResult = Literal["yes", "no", "scalar", "void"]
+
+
+class Settlement(_KalshiModel):
+    """One row from GET /portfolio/settlements.
+
+    Field naming mirrors Kalshi's payload but normalised to integer
+    cents for money fields and integer contracts for counts. The raw
+    decimal-string and fixed-point values are converted at parse time
+    via the parser below; do not construct Settlement directly from
+    Kalshi's wire format — use parse_settlement_record.
+
+    Fields documented as nullable per Kalshi's schema:
+      - ``value`` is the per-contract payout for binary markets;
+        scalar markets may not populate it.
+      - ``settled_at_ms`` is derived from Kalshi's ``settled_time`` ISO
+        string at parse time. We normalise to milliseconds for parity
+        with all other timestamps in the codebase.
+    """
+
+    ticker: str
+    event_ticker: str
+    market_result: MarketResult
+    yes_count: int
+    no_count: int
+    yes_cost_basis_cents: int
+    no_cost_basis_cents: int
+    revenue_cents: int
+    fee_cost_cents: int
+    settled_at_ms: int
+    value_cents: int | None = None
+
+
+def parse_settlement_record(raw: dict[str, Any]) -> Settlement:
+    """Parse one Kalshi /portfolio/settlements record into our Settlement
+    model.
+
+    Wire-format quirks handled here:
+      - Counts arrive as fixed-point strings (``yes_count_fp``,
+        ``no_count_fp``); converted to int via ``_maybe_count``.
+      - Cost basis arrives as decimal-string dollars
+        (``yes_total_cost_dollars``, ``no_total_cost_dollars``);
+        converted to cents via ``dollars_string_to_cents``.
+      - ``revenue`` arrives as integer cents — pass through.
+      - ``fee_cost`` arrives as decimal-string dollars; convert.
+      - ``settled_time`` arrives as ISO 8601 string; convert to
+        milliseconds. Both UTC ('Z' suffix) and timezone-aware
+        formats are accepted.
+      - ``value`` may be absent or null (scalar markets); None passes
+        through.
+    """
+    from datetime import datetime, timezone
+
+    yes_count = _maybe_count(raw.get("yes_count_fp", 0)) or 0
+    no_count = _maybe_count(raw.get("no_count_fp", 0)) or 0
+
+    yes_cost = dollars_string_to_cents(raw.get("yes_total_cost_dollars")) or 0
+    no_cost = dollars_string_to_cents(raw.get("no_total_cost_dollars")) or 0
+    fee_cost = dollars_string_to_cents(raw.get("fee_cost")) or 0
+
+    revenue = raw.get("revenue", 0)
+    if not isinstance(revenue, int):
+        raise ValueError(
+            f"settlement.revenue must be integer cents, got "
+            f"{type(revenue).__name__}: {revenue!r}"
+        )
+
+    settled_time = raw.get("settled_time")
+    if not isinstance(settled_time, str) or not settled_time:
+        raise ValueError(
+            f"settlement.settled_time must be a non-empty ISO 8601 string, "
+            f"got {settled_time!r}"
+        )
+    iso = settled_time.replace("Z", "+00:00")
+    dt = datetime.fromisoformat(iso)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    settled_at_ms = int(dt.timestamp() * 1000)
+
+    value_raw = raw.get("value")
+    value_cents: int | None
+    if value_raw is None:
+        value_cents = None
+    elif isinstance(value_raw, int):
+        value_cents = value_raw
+    else:
+        raise ValueError(
+            f"settlement.value must be integer cents or null, got "
+            f"{type(value_raw).__name__}: {value_raw!r}"
+        )
+
+    return Settlement(
+        ticker=str(raw["ticker"]),
+        event_ticker=str(raw.get("event_ticker", "")),
+        market_result=raw["market_result"],
+        yes_count=int(yes_count),
+        no_count=int(no_count),
+        yes_cost_basis_cents=int(yes_cost),
+        no_cost_basis_cents=int(no_cost),
+        revenue_cents=revenue,
+        fee_cost_cents=int(fee_cost),
+        settled_at_ms=settled_at_ms,
+        value_cents=value_cents,
+    )
 
 
 def parse_balance(raw: dict[str, Any]) -> Balance:

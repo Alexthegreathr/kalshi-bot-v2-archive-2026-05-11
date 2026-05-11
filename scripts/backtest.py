@@ -75,8 +75,21 @@ def _parse_iso_to_ms(s: str) -> int:
     return int(dt.timestamp() * 1000)
 
 
-def _import_strategy(import_path: str) -> Strategy:
-    """Import a Strategy from 'module.path:ClassName' notation."""
+def _import_strategy(
+    import_path: str,
+    *,
+    strategy_config: Path | None = None,
+) -> Strategy:
+    """Import a Strategy from 'module.path:ClassName' notation.
+
+    If ``strategy_config`` is provided, the class is constructed with
+    that path as the sole positional argument — this is the convention
+    the Phase 3d ``EnsembleStrategy`` uses to load its calibration
+    parameters. Strategies that don't need configuration (NullStrategy,
+    MidPriceStrategy) are constructed with no args; if the user passes
+    ``--strategy-config`` to one of them the construction will fail
+    loudly because the strategy's ``__init__`` won't accept it.
+    """
     if ":" not in import_path:
         raise SystemExit(
             f"--strategy must be 'module.path:ClassName', got "
@@ -90,7 +103,17 @@ def _import_strategy(import_path: str) -> Strategy:
     if not hasattr(mod, cls_name):
         raise SystemExit(f"{mod_path} has no attribute {cls_name}")
     cls = getattr(mod, cls_name)
-    instance = cls()
+    try:
+        if strategy_config is not None:
+            instance = cls(strategy_config)
+        else:
+            instance = cls()
+    except TypeError as exc:
+        raise SystemExit(
+            f"could not construct {import_path}: {exc}. "
+            f"Strategies that need a calibration config require "
+            f"--strategy-config <path>."
+        ) from exc
     if not isinstance(instance, Strategy):
         raise SystemExit(
             f"{import_path} does not satisfy the Strategy protocol "
@@ -156,6 +179,17 @@ def main() -> int:
         "--allow-demo", action="store_true",
         help="Allow running on a demo events DB (default: refuse).",
     )
+    parser.add_argument(
+        "--strategy-config", default=None,
+        help=(
+            "Optional path to a strategy-specific config file (e.g. "
+            "the calibration_config.yaml produced by "
+            "scripts/calibrate_ensemble.py for EnsembleStrategy). "
+            "Strategies without configuration (NullStrategy, "
+            "MidPriceStrategy) ignore this and must be invoked "
+            "without it."
+        ),
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -208,7 +242,12 @@ def main() -> int:
         )
         return 2
 
-    strategy = _import_strategy(args.strategy)
+    strategy_config = (
+        Path(args.strategy_config) if args.strategy_config else None
+    )
+    strategy = _import_strategy(
+        args.strategy, strategy_config=strategy_config,
+    )
 
     inputs = HarnessInputs(
         strategy=strategy,
